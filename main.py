@@ -1,19 +1,25 @@
 import logger, hl_tcp, hl_tls, hl_http, hl_ws # type: ignore
-import h11, json
+import h11, json, time
 from wsproto.utilities import ProtocolError
 
 HOST = "api.hyperliquid.xyz"
 PORT = 443
 
 
-def close_step(step, func, *args):
-    # One failed close must not skip the remaining ones, and must not replace
-    # the exception that brought us here. Only network/protocol errors are
-    # swallowed; a coding mistake still raises.
+def close_step(step, conn_id, func, *args):
     try:
-        func(*args)
+        func(*args, conn_id=conn_id)
     except (OSError, ProtocolError) as e:
-        logger.log("close_error", step=step, error_type=type(e).__name__, error=str(e))
+        logger.log("close_error", conn_id=conn_id, step=step, error_type=type(e).__name__, error=str(e))
+
+
+# Every connection gets an id that appears in all of its events, so the log
+# shows which connection opened, failed or closed.
+HTTP_ID = "http_1"
+WS_ID = "ws_1"
+
+# One fresh file per run, so a single session can be replayed on its own.
+logger.open_log(f"logs/session_{time.strftime('%Y%m%d_%H%M%S')}.jsonl")
 
 
 # Each name stays None until that object exists, so the finally block knows
@@ -22,11 +28,11 @@ sock_http = ssl_obj_http = incoming_http = outgoing_http = None
 sock_ws = ssl_obj_ws = incoming_ws = outgoing_ws = ws = None
 
 try:
-    sock_http = hl_tcp.tcp_open(HOST, PORT)
-    ssl_obj_http, incoming_http, outgoing_http = hl_tls.tls_handshake(sock_http, HOST)
+    sock_http = hl_tcp.tcp_open(HOST, PORT, conn_id=HTTP_ID)
+    ssl_obj_http, incoming_http, outgoing_http = hl_tls.tls_handshake(sock_http, HOST, conn_id=HTTP_ID)
     conn_http = h11.Connection(our_role=h11.CLIENT)
-    hl_http.send_request(sock_http, ssl_obj_http, outgoing_http, conn_http, "/info", b'{"type": "meta"}', HOST)
-    status_code, response_body_bytes = hl_http.read_response(sock_http, ssl_obj_http, incoming_http, conn_http)
+    hl_http.send_request(sock_http, ssl_obj_http, outgoing_http, conn_http, "/info", b'{"type": "meta"}', HOST, conn_id=HTTP_ID)
+    status_code, response_body_bytes = hl_http.read_response(sock_http, ssl_obj_http, incoming_http, conn_http, conn_id=HTTP_ID)
 
     if status_code != 200:
         raise Exception(f"HTTP request failed with status code {status_code}")
@@ -34,9 +40,13 @@ try:
         universe = json.loads(response_body_bytes.decode("utf-8"))
         tokens = [token['name'] for token in universe['universe']]
 
-    sock_ws = hl_tcp.tcp_open(HOST, PORT)
-    ssl_obj_ws, incoming_ws, outgoing_ws = hl_tls.tls_handshake(sock_ws, HOST)
-    ws = hl_ws.ws_handshake(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, HOST, path="/ws")
+    sock_ws = hl_tcp.tcp_open(HOST, PORT, conn_id=WS_ID)
+    ssl_obj_ws, incoming_ws, outgoing_ws = hl_tls.tls_handshake(sock_ws, HOST, conn_id=WS_ID)
+    ws = hl_ws.ws_handshake(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, HOST, path="/ws", conn_id=WS_ID)
+
+    subscription = {"method": "subscribe", "subscription": {"type": "l2Book", "coin": "BTC", "fast": True}}
+    hl_ws.ws_send_text(sock_ws, ssl_obj_ws, outgoing_ws, ws, json.dumps(subscription), conn_id=WS_ID)
+    hl_ws.ws_receive(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws, 30, conn_id=WS_ID)
 
 except BaseException as e:
     # Record why we're shutting down (including Ctrl+C), then let it propagate.
@@ -45,15 +55,15 @@ except BaseException as e:
 
 finally:
     if ws is not None:
-        close_step("ws_close", hl_ws.ws_close, sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws)
+        close_step("ws_close", WS_ID, hl_ws.ws_close, sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws)
     if ssl_obj_ws is not None:
-        close_step("tls_close_ws", hl_tls.tls_close, sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws)
+        close_step("tls_close_ws", WS_ID, hl_tls.tls_close, sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws)
     if sock_ws is not None:
-        close_step("tcp_close_ws", hl_tcp.tcp_close, sock_ws)
+        close_step("tcp_close_ws", WS_ID, hl_tcp.tcp_close, sock_ws)
 
     if ssl_obj_http is not None:
-        close_step("tls_close_http", hl_tls.tls_close, sock_http, ssl_obj_http, incoming_http, outgoing_http)
+        close_step("tls_close_http", HTTP_ID, hl_tls.tls_close, sock_http, ssl_obj_http, incoming_http, outgoing_http)
     if sock_http is not None:
-        close_step("tcp_close_http", hl_tcp.tcp_close, sock_http)
+        close_step("tcp_close_http", HTTP_ID, hl_tcp.tcp_close, sock_http)
 
     logger.close_log()

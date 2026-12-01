@@ -1,20 +1,20 @@
-import ssl, socket
+import ssl, socket, time
 from wsproto import WSConnection, ConnectionType
 from wsproto.connection import ConnectionState
-from wsproto.events import Request, AcceptConnection, RejectConnection, CloseConnection
+from wsproto.events import Request, AcceptConnection, RejectConnection, CloseConnection, TextMessage, Ping
 from wsproto.utilities import RemoteProtocolError
 import hl_tls, logger
 
-def ws_handshake(sock, ssl_obj, incoming, outgoing, hostname, path):
+def ws_handshake(sock, ssl_obj, incoming, outgoing, hostname, path, *, conn_id):
     ws = WSConnection(ConnectionType.CLIENT)
     payload = ws.send(Request(host=hostname, target=path))
-    logger.log("ws_upgrade_request", payload=payload.decode())
+    logger.log("ws_upgrade_request", conn_id=conn_id, payload=payload.decode())
     ssl_obj.write(payload)
     hl_tls.flush_outgoing(sock, outgoing)
     while True:
         data = sock.recv(65536)
         if not data:
-            logger.log("tcp_closed_by_peer")
+            logger.log("tcp_closed_by_peer", conn_id=conn_id)
             raise ConnectionError("Connection closed by server")
         incoming.write(data)
         try:
@@ -22,63 +22,149 @@ def ws_handshake(sock, ssl_obj, incoming, outgoing, hostname, path):
                 try:
                     incoming_data = ssl_obj.read(65536)
                     if not incoming_data:
-                        logger.log("tls_closed_by_peer")
+                        logger.log("tls_closed_by_peer", conn_id=conn_id)
                         raise ConnectionError("server closed the connection during WebSocket handshake")
                     ws.receive_data(incoming_data)
                 except ssl.SSLWantReadError:
                     break
                 for event in ws.events():
                     if isinstance(event, AcceptConnection):
-                        logger.log("ws_accepted")
+                        # Bytes that arrived after the 101 may still be buffered in
+                        # `incoming`, in OpenSSL, or inside `ws` itself. Every reader
+                        # after this point must process those before calling recv().
+                        logger.log("ws_accepted", conn_id=conn_id)
                         return ws
                     elif isinstance(event, RejectConnection):
                         headers = [(name.decode(), value.decode()) for name, value in event.headers]
-                        logger.log("ws_upgrade_rejected", status_code=event.status_code, headers=headers)
+                        logger.log("ws_upgrade_rejected", conn_id=conn_id, status_code=event.status_code, headers=headers)
                         raise ConnectionError(f"WebSocket upgrade rejected: {event.status_code}")
         except (ssl.SSLError, RemoteProtocolError) as e:
-            logger.log("ws_upgrade_error", error=str(e))
+            logger.log("ws_upgrade_error", conn_id=conn_id, error=str(e))
             raise
 
-def ws_close(sock, ssl_obj, incoming, outgoing, ws, code=1000, reason="client closing", timeout=5):
-    # Already fully closed: nothing to send.
+def ws_send_event(sock, ssl_obj, outgoing, ws, event):
+    payload = ws.send(event)
+    ssl_obj.write(payload)
+    hl_tls.flush_outgoing(sock, outgoing)
+
+def ws_send_text(sock, ssl_obj, outgoing, ws, text, *, conn_id):
+    logger.log("ws_send", conn_id=conn_id, payload=text)
+    ws_send_event(sock, ssl_obj, outgoing, ws, TextMessage(data=text))
+
+def _feed_ws(ssl_obj, ws):
+    # Moves everything TLS can already decrypt into wsproto, without touching the
+    # socket. Returns False once the server's close_notify has been read.
+    while True:
+        try:
+            incoming_data = ssl_obj.read(65536)
+        except ssl.SSLWantReadError:
+            return True
+        if not incoming_data:
+            return False
+        ws.receive_data(incoming_data)
+
+def _recv_until(sock, deadline):
+    # One recv() that gives up at `deadline`. Returns None on timeout. The
+    # timeout is removed again afterwards so it never applies to sends.
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    sock.settimeout(remaining)
+    try:
+        return sock.recv(65536)
+    except socket.timeout:
+        return None
+    finally:
+        sock.settimeout(None)
+
+def _log_other_event(event, conn_id, during):
+    # Anything we don't act on is still recorded, so nothing on the wire is silent.
+    logger.log("ws_unhandled_event", conn_id=conn_id, during=during,
+               ws_event=type(event).__name__, detail=repr(event))
+
+def ws_receive(sock, ssl_obj, incoming, outgoing, ws, duration, *, conn_id):
+    chunks = []
+    deadline = time.monotonic() + duration
+    try:
+        while True:
+            # Process what is already buffered (MemoryBIO, OpenSSL, wsproto)
+            # before blocking: the kernel socket knows nothing about those bytes.
+            tls_open = _feed_ws(ssl_obj, ws)
+            for event in ws.events():
+                if isinstance(event, Ping):
+                    logger.log("ws_ping_received", conn_id=conn_id, payload=bytes(event.payload).hex())
+                    pong = event.response()
+                    ws_send_event(sock, ssl_obj, outgoing, ws, event=pong)
+                    logger.log("ws_pong_sent", conn_id=conn_id, payload=bytes(pong.payload).hex())
+                elif isinstance(event, TextMessage):
+                    chunks.append(event.data)
+                    if event.message_finished:
+                        logger.log("ws_receive", conn_id=conn_id, payload="".join(chunks))
+                        chunks = []
+                elif isinstance(event, CloseConnection):
+                    logger.log("ws_closed_by_peer", conn_id=conn_id, code=event.code, reason=event.reason)
+                    reply = event.response()
+                    ws_send_event(sock, ssl_obj, outgoing, ws, event=reply)
+                    logger.log("ws_close_reply_sent", conn_id=conn_id, code=reply.code, reason=reply.reason)
+                    return
+                else:
+                    _log_other_event(event, conn_id, during="receive")
+            if not tls_open:
+                logger.log("tls_closed_by_peer", conn_id=conn_id)
+                raise ConnectionError("server closed the connection")
+
+            data = _recv_until(sock, deadline)
+            if data is None:
+                logger.log("ws_receive_timeout", conn_id=conn_id, duration=duration)
+                return
+            if not data:
+                logger.log("tcp_closed_by_peer", conn_id=conn_id)
+                raise ConnectionError("Connection closed by server")
+            incoming.write(data)
+    except (ssl.SSLError, RemoteProtocolError) as e:
+        logger.log("protocol_error", conn_id=conn_id, error=str(e))
+        raise
+
+
+def ws_close(sock, ssl_obj, incoming, outgoing, ws, code=1000, reason="client closing", timeout=5, *, conn_id):
     if ws.state not in (ConnectionState.OPEN, ConnectionState.REMOTE_CLOSING):
-        logger.log("ws_close_skipped", state=ws.state.name)
+        logger.log("ws_close_skipped", conn_id=conn_id, state=ws.state.name)
         return
     # In REMOTE_CLOSING the server closed first and this frame is our reply;
     # in OPEN we start the close and must wait for the server's reply.
-    payload = ws.send(CloseConnection(code=code, reason=reason))
-    ssl_obj.write(payload)
-    hl_tls.flush_outgoing(sock, outgoing)
-    logger.log("ws_close_sent", code=code, reason=reason)
+    logger.log("ws_close_sent", conn_id=conn_id, code=code, reason=reason)
+    ws_send_event(sock, ssl_obj, outgoing, ws, CloseConnection(code=code, reason=reason))
+
     if ws.state is ConnectionState.CLOSED:
-        logger.log("ws_closed", initiator="server")
+        logger.log("ws_closed", conn_id=conn_id, initiator="server")
         return
-    sock.settimeout(timeout)
+    deadline = time.monotonic() + timeout
     try:
         while True:
-            data = sock.recv(65536)
+            # Same rule as ws_receive: the server's close reply may already be
+            # buffered, so look there before waiting on the socket.
+            tls_open = _feed_ws(ssl_obj, ws)
+            for event in ws.events():
+                if isinstance(event, CloseConnection):
+                    logger.log("ws_closed", conn_id=conn_id, initiator="client", code=event.code, reason=event.reason)
+                    return
+                # Messages still in flight before the server's close reply are
+                # dropped, but recorded.
+                _log_other_event(event, conn_id, during="close")
+            if not tls_open:
+                logger.log("ws_close_unacknowledged", conn_id=conn_id, why="tls_closed_by_peer")
+                return
+
+            data = _recv_until(sock, deadline)
+            if data is None:
+                logger.log("ws_close_unacknowledged", conn_id=conn_id, why="timeout")
+                return
             if not data:
-                logger.log("ws_close_unacknowledged", why="tcp_closed_by_peer")
+                logger.log("ws_close_unacknowledged", conn_id=conn_id, why="tcp_closed_by_peer")
                 return
             incoming.write(data)
-            while True:
-                try:
-                    incoming_data = ssl_obj.read(65536)
-                    if not incoming_data:
-                        logger.log("ws_close_unacknowledged", why="tls_closed_by_peer")
-                        return
-                    ws.receive_data(incoming_data)
-                except ssl.SSLWantReadError:
-                    break
-                # Messages still in flight before the server's close reply are dropped.
-                for event in ws.events():
-                    if isinstance(event, CloseConnection):
-                        logger.log("ws_closed", initiator="client", code=event.code, reason=event.reason)
-                        return
-    except socket.timeout:
-        logger.log("ws_close_unacknowledged", why="timeout")
     except (ConnectionResetError, BrokenPipeError):
-        logger.log("ws_close_unacknowledged", why="connection_reset")
+        logger.log("ws_close_unacknowledged", conn_id=conn_id, why="connection_reset")
     except (ssl.SSLError, RemoteProtocolError) as e:
-        logger.log("ws_close_error", error=str(e))
+        logger.log("ws_close_error", conn_id=conn_id, error=str(e))
         raise
