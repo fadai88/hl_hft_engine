@@ -1,5 +1,6 @@
 import logger, hl_tcp, hl_tls, hl_http, hl_ws # type: ignore
-import h11, json, time
+import h11, json, time, threading
+import log_reader
 from wsproto.utilities import ProtocolError
 
 HOST = "api.hyperliquid.xyz"
@@ -19,7 +20,13 @@ HTTP_ID = "http_1"
 WS_ID = "ws_1"
 
 # One fresh file per run, so a single session can be replayed on its own.
-logger.open_log(f"logs/session_{time.strftime('%Y%m%d_%H%M%S')}.jsonl")
+log_path = f"logs/session_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
+logger.open_log(log_path)
+
+# The reader follows the log file in its own thread and stops at session_end.
+# Started after open_log so the file it waits for is guaranteed to appear.
+reader = threading.Thread(target=log_reader.follow_log, args=(log_path,))
+reader.start()
 
 
 # Each name stays None until that object exists, so the finally block knows
@@ -66,4 +73,5 @@ finally:
     if sock_http is not None:
         close_step("tcp_close_http", HTTP_ID, hl_tcp.tcp_close, sock_http)
 
-    logger.close_log()
+    logger.close_log()  # writes session_end, which tells the reader to stop
+    reader.join()

@@ -94,8 +94,8 @@ def ws_receive(sock, ssl_obj, incoming, outgoing, ws, duration, *, conn_id):
                 if isinstance(event, Ping):
                     logger.log("ws_ping_received", conn_id=conn_id, payload=bytes(event.payload).hex())
                     pong = event.response()
+                    logger.log("ws_pong", conn_id=conn_id, payload=bytes(pong.payload).hex())
                     ws_send_event(sock, ssl_obj, outgoing, ws, event=pong)
-                    logger.log("ws_pong_sent", conn_id=conn_id, payload=bytes(pong.payload).hex())
                 elif isinstance(event, TextMessage):
                     chunks.append(event.data)
                     if event.message_finished:
@@ -104,8 +104,8 @@ def ws_receive(sock, ssl_obj, incoming, outgoing, ws, duration, *, conn_id):
                 elif isinstance(event, CloseConnection):
                     logger.log("ws_closed_by_peer", conn_id=conn_id, code=event.code, reason=event.reason)
                     reply = event.response()
+                    logger.log("ws_close_reply", conn_id=conn_id, code=reply.code, reason=reply.reason)
                     ws_send_event(sock, ssl_obj, outgoing, ws, event=reply)
-                    logger.log("ws_close_reply_sent", conn_id=conn_id, code=reply.code, reason=reply.reason)
                     return
                 else:
                     _log_other_event(event, conn_id, during="receive")
@@ -132,7 +132,7 @@ def ws_close(sock, ssl_obj, incoming, outgoing, ws, code=1000, reason="client cl
         return
     # In REMOTE_CLOSING the server closed first and this frame is our reply;
     # in OPEN we start the close and must wait for the server's reply.
-    logger.log("ws_close_sent", conn_id=conn_id, code=code, reason=reason)
+    logger.log("ws_closing", conn_id=conn_id, code=code, reason=reason)
     ws_send_event(sock, ssl_obj, outgoing, ws, CloseConnection(code=code, reason=reason))
 
     if ws.state is ConnectionState.CLOSED:

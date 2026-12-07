@@ -1,0 +1,53 @@
+import json
+import sys
+import time
+
+import state_machine
+
+POLL_INTERVAL = 0.01  # seconds to wait when there is no new data yet
+
+
+def follow_log(path, follow=True):
+    """Feed every event in a session log to a StateMachine.
+
+    follow=True (live): wait for the file to appear and for new lines as the
+    writer appends them, and return after session_end.
+    follow=False (replay): the file is finished, so end of file also ends the
+    session. This covers sessions that crashed before writing session_end.
+    Live and replay share this one loop, so a replay exercises the same code.
+    """
+    while True:
+        try:
+            f = open(path, "r", encoding="utf-8")
+            break
+        except FileNotFoundError:
+            if not follow:
+                raise  # in replay the file must already exist
+            time.sleep(POLL_INTERVAL)
+
+    sm = state_machine.StateMachine()
+    pending = ""  # start of a line the writer hasn't finished yet
+
+    with f:
+        while True:
+            chunk = f.readline()
+            if not chunk:
+                if not follow:
+                    if pending:
+                        # A crash cut the last line short: it can never complete.
+                        print(f"replay: ignoring incomplete last line: {pending!r}", file=sys.stderr)
+                    return
+                # No new data yet.
+                time.sleep(POLL_INTERVAL)
+                continue
+
+            pending += chunk
+            if not pending.endswith("\n"):
+                # We caught the writer halfway through a line: wait for the rest.
+                continue
+
+            line, pending = pending, ""
+            event = json.loads(line)
+            sm.update(event)
+            if event["event"] == "session_end":
+                return

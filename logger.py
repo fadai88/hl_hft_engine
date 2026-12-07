@@ -20,7 +20,11 @@ def log(event_type, **details):
     if _log_file is None:
         raise RuntimeError("logger.open_log() must be called before logging")
     event_dict = {
+        # ts: wall clock, comparable with exchange timestamps but can jump
+        # (NTP adjustments). mono_ns: monotonic clock, never goes backwards;
+        # use it for durations, timers and latency.
         'ts': time.time_ns(),
+        'mono_ns': time.perf_counter_ns(),
         'event': event_type,
         **details
     }
@@ -32,5 +36,6 @@ def log(event_type, **details):
 def close_log():
     global _log_file
     if _log_file is not None:
+        log("session_end")
         _log_file.close()
         _log_file = None
