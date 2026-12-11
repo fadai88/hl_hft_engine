@@ -5,6 +5,10 @@ from wsproto.events import Request, AcceptConnection, RejectConnection, CloseCon
 from wsproto.utilities import RemoteProtocolError
 import hl_tls, logger
 
+# How long ws_receive may wait for data before calling on_idle again. It bounds
+# how long a queued order can wait to be sent while the market is quiet.
+IDLE_INTERVAL = 0.05  # seconds
+
 def ws_handshake(sock, ssl_obj, incoming, outgoing, hostname, path, *, conn_id):
     ws = WSConnection(ConnectionType.CLIENT)
     payload = ws.send(Request(host=hostname, target=path))
@@ -82,7 +86,7 @@ def _log_other_event(event, conn_id, during):
     logger.log("ws_unhandled_event", conn_id=conn_id, during=during,
                ws_event=type(event).__name__, detail=repr(event))
 
-def ws_receive(sock, ssl_obj, incoming, outgoing, ws, duration, *, conn_id):
+def ws_receive(sock, ssl_obj, incoming, outgoing, ws, duration, *, conn_id, on_idle=None):
     chunks = []
     deadline = time.monotonic() + duration
     try:
@@ -113,8 +117,18 @@ def ws_receive(sock, ssl_obj, incoming, outgoing, ws, duration, *, conn_id):
                 logger.log("tls_closed_by_peer", conn_id=conn_id)
                 raise ConnectionError("server closed the connection")
 
-            data = _recv_until(sock, deadline)
+            # Let the caller do its own work (e.g. send queued orders) between reads.
+            if on_idle is not None:
+                on_idle()
+            # With an on_idle callback, wake up at least every IDLE_INTERVAL
+            # so it runs even when no data arrives.
+            wait_until = deadline
+            if on_idle is not None:
+                wait_until = min(deadline, time.monotonic() + IDLE_INTERVAL)
+            data = _recv_until(sock, wait_until)
             if data is None:
+                if time.monotonic() < deadline:
+                    continue  # only the short wait ran out: go round again
                 logger.log("ws_receive_timeout", conn_id=conn_id, duration=duration)
                 return
             if not data:

@@ -1,13 +1,15 @@
 import json
 import sys
 import time
+from queue import Queue
+from typing import Optional
 
 import state_machine
 
 POLL_INTERVAL = 0.01  # seconds to wait when there is no new data yet
 
 
-def follow_log(path, follow=True):
+def follow_log(path, follow=True, q: Optional[Queue] = None):
     """Feed every event in a session log to a StateMachine.
 
     follow=True (live): wait for the file to appear and for new lines as the
@@ -48,6 +50,11 @@ def follow_log(path, follow=True):
 
             line, pending = pending, ""
             event = json.loads(line)
-            sm.update(event)
+            decision = sm.update(event)
+            if decision is not None:
+                if q is not None:
+                    q.put((event["ts"], event["mono_ns"], decision))  # live: the network thread carries it out
+                else:
+                    print(event["ts"], decision)  # replay: no network thread
             if event["event"] == "session_end":
                 return

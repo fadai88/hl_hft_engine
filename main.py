@@ -2,16 +2,41 @@ import logger, hl_tcp, hl_tls, hl_http, hl_ws # type: ignore
 import h11, json, time, threading
 import log_reader
 from wsproto.utilities import ProtocolError
+import queue
+import dataclasses
+from decimal import Decimal
+import actions
 
 HOST = "api.hyperliquid.xyz"
 PORT = 443
 
+action_queue = queue.Queue()
 
 def close_step(step, conn_id, func, *args):
     try:
         func(*args, conn_id=conn_id)
     except (OSError, ProtocolError) as e:
         logger.log("close_error", conn_id=conn_id, step=step, error_type=type(e).__name__, error=str(e))
+
+
+def drain_actions():
+    """Called by ws_receive between reads: take every action the reader thread
+    has queued and carry it out. Dry run for now: log it, send nothing.
+
+    Runs on the network thread, so only this thread ever writes the log.
+    """
+    while True:
+        try:
+            trigger_ts, trigger_mono_ns, action = action_queue.get_nowait()
+        except queue.Empty:
+            break
+        # Decimal isn't JSON-serialisable; prices and sizes are logged as strings.
+        fields = {k: str(v) if isinstance(v, Decimal) else v
+                  for k, v in dataclasses.asdict(action).items()}
+        logger.log("action", kind=type(action).__name__, **fields,
+                   trigger_ts=trigger_ts, trigger_mono_ns=trigger_mono_ns)
+        logger.log("action_not_sent", kind=type(action).__name__, cloid=action.cloid,
+                   reason="dry_run")
 
 
 # Every connection gets an id that appears in all of its events, so the log
@@ -25,7 +50,8 @@ logger.open_log(log_path)
 
 # The reader follows the log file in its own thread and stops at session_end.
 # Started after open_log so the file it waits for is guaranteed to appear.
-reader = threading.Thread(target=log_reader.follow_log, args=(log_path,))
+reader = threading.Thread(target=log_reader.follow_log, args=(log_path,),
+                          kwargs={"follow": True, "q": action_queue})
 reader.start()
 
 
@@ -53,7 +79,7 @@ try:
 
     subscription = {"method": "subscribe", "subscription": {"type": "l2Book", "coin": "BTC", "fast": True}}
     hl_ws.ws_send_text(sock_ws, ssl_obj_ws, outgoing_ws, ws, json.dumps(subscription), conn_id=WS_ID)
-    hl_ws.ws_receive(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws, 30, conn_id=WS_ID)
+    hl_ws.ws_receive(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws, 30, conn_id=WS_ID, on_idle=drain_actions)
 
 except BaseException as e:
     # Record why we're shutting down (including Ctrl+C), then let it propagate.

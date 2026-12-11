@@ -4,4 +4,4 @@ import sys
 
 import log_reader
 
-log_reader.follow_log(sys.argv[1], follow=False)
+log_reader.follow_log(sys.argv[1], follow=False, q=None)  # no queue because no main.py to read it
