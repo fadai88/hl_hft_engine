@@ -8,6 +8,12 @@ import state_machine
 
 POLL_INTERVAL = 0.01  # seconds to wait when there is no new data yet
 
+# Put on the queue right after the reader has processed shutdown_requested.
+# The queue is first-in first-out, so when the network thread takes this off,
+# it has already taken every action decided before shutdown. It isn't an
+# action: whoever drains the queue must recognise it and stop there.
+HANDOVER_DONE = object()
+
 
 def follow_log(path, follow=True, q: Optional[Queue] = None):
     """Feed every event in a session log to a StateMachine.
@@ -56,5 +62,7 @@ def follow_log(path, follow=True, q: Optional[Queue] = None):
                     q.put((event["ts"], event["mono_ns"], decision))  # live: the network thread carries it out
                 else:
                     print(event["ts"], decision)  # replay: no network thread
+            if event["event"] == state_machine.SHUTDOWN_EVENT and q is not None:
+                q.put(HANDOVER_DONE)
             if event["event"] == "session_end":
                 return

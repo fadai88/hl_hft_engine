@@ -22,6 +22,12 @@ WS_CLOSE_EVENTS = {
 # them: the state machine regenerates its actions from the market events alone.
 ACTION_EVENTS = {"action", "action_not_sent"}
 
+# The network thread logs this before it starts closing connections. From then
+# on the state machine decides nothing new, so every action is decided before
+# the network thread's last drain. It's an ordinary log event, so replay stops
+# deciding at exactly the same point.
+SHUTDOWN_EVENT = "shutdown_requested"
+
 
 class StateMachine:
     def __init__(self):
@@ -29,16 +35,32 @@ class StateMachine:
         self.best_ask = None
         self.last_ts = None
         self.ws_open = False
+        self.shutting_down = False
         self.order_state = "none"
         self.order_cloid = None
+        # Client order ids must be unique across sessions and identical in
+        # replay, so they come from the log, never from the clock or random:
+        # top 64 bits = ts of the session's first event, bottom 64 = a counter.
+        self.cloid_base = None
         self.next_cloid = 1
         self.updates_since_place = 0
 
+    def _new_cloid(self):
+        n = self.cloid_base | self.next_cloid
+        self.next_cloid += 1
+        return f"0x{n:032x}"
+
     def update(self, event):
         kind = event["event"]
+        if self.cloid_base is None:
+            self.cloid_base = event["ts"] << 64
         if kind in ACTION_EVENTS:
             return None
         self.last_ts = event["ts"]
+
+        if kind == SHUTDOWN_EVENT:
+            self.shutting_down = True
+            return None
 
         if kind == "ws_receive":
             payload = json.loads(event["payload"])
@@ -49,9 +71,10 @@ class StateMachine:
                 if self.best_bid is not None and self.best_ask is not None:
                     mid_price = (self.best_bid + self.best_ask) / 2
                     print(event["ts"], f"Mid Price: {mid_price}")
+                    if self.shutting_down:
+                        return None  # keep tracking the book, but decide nothing
                     if self.order_state == "none":
-                        self.order_cloid = self.next_cloid
-                        self.next_cloid += 1
+                        self.order_cloid = self._new_cloid()
                         self.order_state = "placed"
                         self.updates_since_place = 0
                         price = (self.best_bid * Decimal("0.9")).quantize(Decimal("1"), rounding=ROUND_DOWN)

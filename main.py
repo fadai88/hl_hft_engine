@@ -19,24 +19,65 @@ def close_step(step, conn_id, func, *args):
         logger.log("close_error", conn_id=conn_id, step=step, error_type=type(e).__name__, error=str(e))
 
 
-def drain_actions():
-    """Called by ws_receive between reads: take every action the reader thread
-    has queued and carry it out. Dry run for now: log it, send nothing.
+def execute_action(trigger_ts, trigger_mono_ns, action):
+    """Carry out one action. Dry run for now: log it, send nothing.
 
     Runs on the network thread, so only this thread ever writes the log.
     """
+    # Decimal isn't JSON-serialisable; prices and sizes are logged as strings.
+    fields = {k: str(v) if isinstance(v, Decimal) else v
+              for k, v in dataclasses.asdict(action).items()}
+    logger.log("action", kind=type(action).__name__, **fields,
+               trigger_ts=trigger_ts, trigger_mono_ns=trigger_mono_ns)
+    logger.log("action_not_sent", kind=type(action).__name__, cloid=action.cloid,
+               reason="dry_run")
+
+
+def drain_actions():
+    """Called by ws_receive between reads: carry out every action the reader
+    thread has queued so far, without waiting for more."""
     while True:
         try:
-            trigger_ts, trigger_mono_ns, action = action_queue.get_nowait()
+            item = action_queue.get_nowait()
         except queue.Empty:
             break
-        # Decimal isn't JSON-serialisable; prices and sizes are logged as strings.
-        fields = {k: str(v) if isinstance(v, Decimal) else v
-                  for k, v in dataclasses.asdict(action).items()}
-        logger.log("action", kind=type(action).__name__, **fields,
-                   trigger_ts=trigger_ts, trigger_mono_ns=trigger_mono_ns)
-        logger.log("action_not_sent", kind=type(action).__name__, cloid=action.cloid,
-                   reason="dry_run")
+        execute_action(*item)
+
+
+# How long shutdown waits for the reader to catch up with shutdown_requested.
+# The reader polls every 10 ms, so this is only reached if something is wrong.
+HANDOVER_TIMEOUT = 2.0  # seconds
+HANDOVER_POLL = 0.05    # seconds between checks that the reader is still alive
+
+
+def hand_over_actions():
+    """Shutdown handover, run before any connection is closed.
+
+    Log shutdown_requested, after which the state machine decides nothing new.
+    Then carry out queued actions until the reader's HANDOVER_DONE marker
+    arrives: the queue is FIFO, so by then every action decided before
+    shutdown has been carried out and logged.
+    """
+    logger.log("shutdown_requested")
+    deadline = time.monotonic() + HANDOVER_TIMEOUT
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.log("reader_handover_timeout", timeout=HANDOVER_TIMEOUT)
+            return
+        try:
+            item = action_queue.get(timeout=min(remaining, HANDOVER_POLL))
+        except queue.Empty:
+            # A dead reader will never send the marker; don't wait out the timeout.
+            # Anything it queued before dying has already been taken off above.
+            if not reader.is_alive():
+                logger.log("reader_dead_at_handover")
+                return
+            continue
+        if item is log_reader.HANDOVER_DONE:
+            logger.log("reader_handover_done")
+            return
+        execute_action(*item)
 
 
 # Every connection gets an id that appears in all of its events, so the log
@@ -87,6 +128,10 @@ except BaseException as e:
     raise
 
 finally:
+    # First, while the connections are still open: collect and log every action
+    # decided so far. Runs on every exit path, including errors and Ctrl+C.
+    hand_over_actions()
+
     if ws is not None:
         close_step("ws_close", WS_ID, hl_ws.ws_close, sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws)
     if ssl_obj_ws is not None:

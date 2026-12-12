@@ -7,9 +7,9 @@ class Place:
     is_buy: bool
     price: Decimal
     size: Decimal
-    cloid: int
+    cloid: str  # "0x" + 32 hex digits, the format Hyperliquid expects
 
 @dataclass(frozen=True)
 class Cancel:
     coin: str
-    cloid: int
+    cloid: str
