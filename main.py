@@ -3,8 +3,6 @@ import h11, json, time, threading
 import log_reader
 from wsproto.utilities import ProtocolError
 import queue
-import dataclasses
-from decimal import Decimal
 import actions
 
 HOST = "api.hyperliquid.xyz"
@@ -24,10 +22,7 @@ def execute_action(trigger_ts, trigger_mono_ns, action):
 
     Runs on the network thread, so only this thread ever writes the log.
     """
-    # Decimal isn't JSON-serialisable; prices and sizes are logged as strings.
-    fields = {k: str(v) if isinstance(v, Decimal) else v
-              for k, v in dataclasses.asdict(action).items()}
-    logger.log("action", kind=type(action).__name__, **fields,
+    logger.log("action", **actions.to_dict(action),
                trigger_ts=trigger_ts, trigger_mono_ns=trigger_mono_ns)
     logger.log("action_not_sent", kind=type(action).__name__, cloid=action.cloid,
                reason="dry_run")
