@@ -2,8 +2,12 @@ import socket
 import time
 import logger # type: ignore
 
+# How long connect() may take. Without a limit, an address that silently drops
+# our packets would block it for the OS default, which can be minutes.
+CONNECT_TIMEOUT = 5  # seconds
 
-def tcp_open(hostname, port, *, conn_id):
+
+def tcp_open(hostname, port, timeout=CONNECT_TIMEOUT, *, conn_id):
     logger.log("dns_resolving", conn_id=conn_id, host=hostname, port=port)
     infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     family, addr = infos[0][0], infos[0][4]
@@ -17,10 +21,14 @@ def tcp_open(hostname, port, *, conn_id):
     logger.log("tcp_connecting", conn_id=conn_id, ip=ip, port=port)
     try:
         # The full sockaddr from getaddrinfo, so IPv6 keeps flowinfo/scope_id.
+        sock.settimeout(timeout)
         sock.connect(addr)
+        sock.settimeout(None)  # back to blocking: the timeout is for connect only
     except OSError as e:
         # The caller never receives this socket, so it must be closed here.
-        logger.log("tcp_connect_failed", conn_id=conn_id, ip=ip, port=port, error=str(e))
+        # A timeout is an OSError too (socket.timeout), with error "timed out".
+        logger.log("tcp_connect_failed", conn_id=conn_id, ip=ip, port=port,
+                   error_type=type(e).__name__, error=str(e), timeout=timeout)
         sock.close()
         raise
     logger.log("tcp_opened", conn_id=conn_id)

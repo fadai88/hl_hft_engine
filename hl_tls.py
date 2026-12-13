@@ -1,5 +1,9 @@
-import ssl, socket
-import logger # type: ignore
+import ssl, socket, time
+import hl_tcp, logger # type: ignore
+
+# How long the whole TLS handshake may take. Without a limit, a server that
+# accepts the TCP connection and then says nothing would block recv() forever.
+HANDSHAKE_TIMEOUT = 10  # seconds
 
 
 def flush_outgoing(sock, outgoing):
@@ -9,7 +13,7 @@ def flush_outgoing(sock, outgoing):
             break
         sock.sendall(data)
 
-def tls_handshake(sock, hostname, *, conn_id):
+def tls_handshake(sock, hostname, timeout=HANDSHAKE_TIMEOUT, *, conn_id):
     context = ssl.create_default_context()
     incoming = ssl.MemoryBIO()
     outgoing = ssl.MemoryBIO()
@@ -20,6 +24,7 @@ def tls_handshake(sock, hostname, *, conn_id):
         server_hostname=hostname
     )
     logger.log("tls_handshake_start", conn_id=conn_id)
+    deadline = time.monotonic() + timeout
     while True:
         try:
             ssl_obj.do_handshake()
@@ -29,7 +34,10 @@ def tls_handshake(sock, hostname, *, conn_id):
             # The SSL object needs more data to continue the handshake
             flush_outgoing(sock, outgoing)
             # Receive more data from the server
-            received_data = sock.recv(65536)
+            received_data = hl_tcp.recv_until(sock, deadline)
+            if received_data is None:
+                logger.log("tls_handshake_timeout", conn_id=conn_id, timeout=timeout)
+                raise TimeoutError(f"TLS handshake not finished within {timeout} s")
             if not received_data:
                 logger.log("tcp_closed_by_peer", conn_id=conn_id)
                 raise ConnectionError("Connection closed by server")

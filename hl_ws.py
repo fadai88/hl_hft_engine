@@ -9,14 +9,22 @@ import hl_tcp, hl_tls, logger
 # how long a queued order can wait to be sent while the market is quiet.
 IDLE_INTERVAL = 0.05  # seconds
 
-def ws_handshake(sock, ssl_obj, incoming, outgoing, hostname, path, *, conn_id):
+# How long the WebSocket upgrade may take, from sending the request to the
+# server's answer. Without a limit, a silent server would block recv() forever.
+HANDSHAKE_TIMEOUT = 10  # seconds
+
+def ws_handshake(sock, ssl_obj, incoming, outgoing, hostname, path, timeout=HANDSHAKE_TIMEOUT, *, conn_id):
     ws = WSConnection(ConnectionType.CLIENT)
     payload = ws.send(Request(host=hostname, target=path))
     logger.log("ws_upgrade_request", conn_id=conn_id, payload=payload.decode())
     ssl_obj.write(payload)
     hl_tls.flush_outgoing(sock, outgoing)
+    deadline = time.monotonic() + timeout
     while True:
-        data = sock.recv(65536)
+        data = hl_tcp.recv_until(sock, deadline)
+        if data is None:
+            logger.log("ws_upgrade_timeout", conn_id=conn_id, timeout=timeout)
+            raise TimeoutError(f"no WebSocket upgrade answer within {timeout} s")
         if not data:
             logger.log("tcp_closed_by_peer", conn_id=conn_id)
             raise ConnectionError("Connection closed by server")
