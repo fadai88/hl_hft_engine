@@ -45,7 +45,7 @@ HANDOVER_TIMEOUT = 2.0  # seconds
 HANDOVER_POLL = 0.05    # seconds between checks that the reader is still alive
 
 
-def hand_over_actions():
+def hand_over_actions(reader):
     """Shutdown handover, run before any connection is closed.
 
     Log shutdown_requested, after which the state machine decides nothing new.
@@ -80,64 +80,77 @@ def hand_over_actions():
 HTTP_ID = "http_1"
 WS_ID = "ws_1"
 
-# One fresh file per run, so a single session can be replayed on its own.
-log_path = f"logs/session_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
-logger.open_log(log_path)
+def session_log_path():
+    """One fresh file per run, so a single session can be replayed on its own.
+    Milliseconds in the name, so two runs started in the same second don't
+    collide (logger opens with mode "x", which would fail on an existing file).
+    Names still sort in start order."""
+    now_ns = time.time_ns()
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now_ns // 1_000_000_000))
+    return f"logs/session_{stamp}_{now_ns // 1_000_000 % 1000:03d}.jsonl"
 
-# The reader follows the log file in its own thread and stops at session_end.
-# Started after open_log so the file it waits for is guaranteed to appear.
-reader = threading.Thread(target=log_reader.follow_log, args=(log_path,),
-                          kwargs={"follow": True, "q": action_queue})
-reader.start()
+
+def main():
+    log_path = session_log_path()
+    logger.open_log(log_path)
+
+    # The reader follows the log file in its own thread and stops at session_end.
+    # Started after open_log so the file it waits for is guaranteed to appear.
+    reader = threading.Thread(target=log_reader.follow_log, args=(log_path,),
+                              kwargs={"follow": True, "q": action_queue})
+    reader.start()
+
+    # Each name stays None until that object exists, so the finally block knows
+    # exactly what has to be closed, however far we got.
+    sock_http = ssl_obj_http = incoming_http = outgoing_http = None
+    sock_ws = ssl_obj_ws = incoming_ws = outgoing_ws = ws = None
+
+    try:
+        sock_http = hl_tcp.tcp_open(HOST, PORT, conn_id=HTTP_ID)
+        ssl_obj_http, incoming_http, outgoing_http = hl_tls.tls_handshake(sock_http, HOST, conn_id=HTTP_ID)
+        conn_http = h11.Connection(our_role=h11.CLIENT)
+        hl_http.send_request(sock_http, ssl_obj_http, outgoing_http, conn_http, "/info", b'{"type": "meta"}', HOST, conn_id=HTTP_ID)
+        status_code, response_body_bytes = hl_http.read_response(sock_http, ssl_obj_http, incoming_http, conn_http, conn_id=HTTP_ID)
+        if status_code != 200:
+            raise hl_http.HTTPStatusError(f"HTTP request failed with status code {status_code}")
+        # Not used yet. Its per-coin szDecimals will set the allowed price and
+        # size precision once the strategy trades more than BTC.
+        meta = json.loads(response_body_bytes.decode("utf-8"))
+
+        sock_ws = hl_tcp.tcp_open(HOST, PORT, conn_id=WS_ID)
+        ssl_obj_ws, incoming_ws, outgoing_ws = hl_tls.tls_handshake(sock_ws, HOST, conn_id=WS_ID)
+        ws = hl_ws.ws_handshake(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, HOST, path="/ws", conn_id=WS_ID)
+
+        subscription = {"method": "subscribe", "subscription": {"type": "l2Book", "coin": "BTC", "fast": True}}
+        hl_ws.ws_send_text(sock_ws, ssl_obj_ws, outgoing_ws, ws, json.dumps(subscription), conn_id=WS_ID)
+        hl_ws.ws_receive(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws, 30, conn_id=WS_ID, on_idle=drain_actions)
+
+    except BaseException as e:
+        # Record why we're shutting down (including Ctrl+C), then let it propagate.
+        logger.log("fatal_error", error_type=type(e).__name__, error=str(e))
+        raise
+
+    finally:
+        # First, while the connections are still open: collect and log every action
+        # decided so far. Runs on every exit path, including errors and Ctrl+C.
+        hand_over_actions(reader)
+
+        if ws is not None:
+            close_step("ws_close", WS_ID, hl_ws.ws_close, sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws)
+        if ssl_obj_ws is not None:
+            close_step("tls_close_ws", WS_ID, hl_tls.tls_close, sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws)
+        if sock_ws is not None:
+            close_step("tcp_close_ws", WS_ID, hl_tcp.tcp_close, sock_ws)
+
+        if ssl_obj_http is not None:
+            close_step("tls_close_http", HTTP_ID, hl_tls.tls_close, sock_http, ssl_obj_http, incoming_http, outgoing_http)
+        if sock_http is not None:
+            close_step("tcp_close_http", HTTP_ID, hl_tcp.tcp_close, sock_http)
+
+        logger.close_log()  # writes session_end, which tells the reader to stop
+        reader.join()
 
 
-# Each name stays None until that object exists, so the finally block knows
-# exactly what has to be closed, however far we got.
-sock_http = ssl_obj_http = incoming_http = outgoing_http = None
-sock_ws = ssl_obj_ws = incoming_ws = outgoing_ws = ws = None
-
-try:
-    sock_http = hl_tcp.tcp_open(HOST, PORT, conn_id=HTTP_ID)
-    ssl_obj_http, incoming_http, outgoing_http = hl_tls.tls_handshake(sock_http, HOST, conn_id=HTTP_ID)
-    conn_http = h11.Connection(our_role=h11.CLIENT)
-    hl_http.send_request(sock_http, ssl_obj_http, outgoing_http, conn_http, "/info", b'{"type": "meta"}', HOST, conn_id=HTTP_ID)
-    status_code, response_body_bytes = hl_http.read_response(sock_http, ssl_obj_http, incoming_http, conn_http, conn_id=HTTP_ID)
-
-    if status_code != 200:
-        raise Exception(f"HTTP request failed with status code {status_code}")
-    else:
-        universe = json.loads(response_body_bytes.decode("utf-8"))
-        tokens = [token['name'] for token in universe['universe']]
-
-    sock_ws = hl_tcp.tcp_open(HOST, PORT, conn_id=WS_ID)
-    ssl_obj_ws, incoming_ws, outgoing_ws = hl_tls.tls_handshake(sock_ws, HOST, conn_id=WS_ID)
-    ws = hl_ws.ws_handshake(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, HOST, path="/ws", conn_id=WS_ID)
-
-    subscription = {"method": "subscribe", "subscription": {"type": "l2Book", "coin": "BTC", "fast": True}}
-    hl_ws.ws_send_text(sock_ws, ssl_obj_ws, outgoing_ws, ws, json.dumps(subscription), conn_id=WS_ID)
-    hl_ws.ws_receive(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws, 30, conn_id=WS_ID, on_idle=drain_actions)
-
-except BaseException as e:
-    # Record why we're shutting down (including Ctrl+C), then let it propagate.
-    logger.log("fatal_error", error_type=type(e).__name__, error=str(e))
-    raise
-
-finally:
-    # First, while the connections are still open: collect and log every action
-    # decided so far. Runs on every exit path, including errors and Ctrl+C.
-    hand_over_actions()
-
-    if ws is not None:
-        close_step("ws_close", WS_ID, hl_ws.ws_close, sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws)
-    if ssl_obj_ws is not None:
-        close_step("tls_close_ws", WS_ID, hl_tls.tls_close, sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws)
-    if sock_ws is not None:
-        close_step("tcp_close_ws", WS_ID, hl_tcp.tcp_close, sock_ws)
-
-    if ssl_obj_http is not None:
-        close_step("tls_close_http", HTTP_ID, hl_tls.tls_close, sock_http, ssl_obj_http, incoming_http, outgoing_http)
-    if sock_http is not None:
-        close_step("tcp_close_http", HTTP_ID, hl_tcp.tcp_close, sock_http)
-
-    logger.close_log()  # writes session_end, which tells the reader to stop
-    reader.join()
+# Importing main.py (from a test, say) must not start a trading session.
+if __name__ == "__main__":
+    main()

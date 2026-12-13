@@ -59,7 +59,8 @@ def follow_log(path, follow=True, q: Optional[Queue] = None):
             decision = sm.update(event)
             if decision is not None:
                 if q is not None:
-                    q.put((event["ts"], event["mono_ns"], decision))  # live: the network thread carries it out
+                    # .get: logs from before 12-06 have no mono_ns.
+                    q.put((event["ts"], event.get("mono_ns"), decision))  # live: the network thread carries it out
                 else:
                     print(event["ts"], decision)  # replay: no network thread
             if event["event"] == state_machine.SHUTDOWN_EVENT and q is not None:

@@ -1,5 +1,17 @@
-draft.py
+# Python
 .venv/
 __pycache__/
-*.txt
+
+# Secrets: private keys and API wallet credentials never go in the repo.
+# Load them from the environment or from one of these files.
+.env
+.env.*
+*.key
+secrets/
+
+# Session logs (one per run) and old scratch output
 logs/
+log_file.txt
+live.txt
+replay.txt
+draft.py

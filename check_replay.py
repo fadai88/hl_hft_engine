@@ -76,9 +76,8 @@ def check(path):
     """Returns "PASS", "FAIL" or "SKIP", after printing the result for path."""
     logged = logged_actions(path)
     if not logged:
-        # Logs from before actions were logged have nothing to compare with.
-        # Decided before replaying: the oldest logs also lack mono_ns, which
-        # replaying them with a queue would need.
+        # Logs from before actions were logged have nothing to compare with,
+        # so there is no point replaying them.
         print(f"SKIP {path}: no action lines in this log")
         return "SKIP"
     difference = compare(logged, replayed_actions(path))

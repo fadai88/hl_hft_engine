@@ -33,7 +33,6 @@ class StateMachine:
     def __init__(self):
         self.best_bid = None
         self.best_ask = None
-        self.last_ts = None
         self.ws_open = False
         self.shutting_down = False
         self.order_state = "none"
@@ -56,7 +55,6 @@ class StateMachine:
             self.cloid_base = event["ts"] << 64
         if kind in ACTION_EVENTS:
             return None
-        self.last_ts = event["ts"]
 
         if kind == SHUTDOWN_EVENT:
             self.shutting_down = True

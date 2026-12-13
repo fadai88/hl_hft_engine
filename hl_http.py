@@ -1,6 +1,10 @@
 import ssl, h11
 import hl_tls, logger # type: ignore
 
+
+class HTTPStatusError(Exception):
+    """The server answered, but not with the status code we needed."""
+
 def send_request(sock, ssl_obj, outgoing, conn, path, body, hostname, *, conn_id):
     request = h11.Request(method="POST",
             target=path,
