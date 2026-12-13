@@ -6,6 +6,12 @@ import time
 # a file. main.py opens one fresh file per session with open_log().
 _log_file = None
 
+# Written in every log's first event (session_start). Lets tools tell a log
+# from before this marker existed (no session_start) from a current one, even
+# if the current one was cut off by a crash before writing anything else.
+#   2: session_start, shutdown_requested handover, hex client order ids.
+LOG_FORMAT = 2
+
 
 def open_log(path):
     global _log_file
@@ -14,6 +20,7 @@ def open_log(path):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     # Mode "x" fails if the file exists, so a session never appends to another one.
     _log_file = open(path, "x", encoding="utf-8")
+    log("session_start", log_format=LOG_FORMAT)
 
 
 def log(event_type, **details):

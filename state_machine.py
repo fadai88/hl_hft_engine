@@ -69,8 +69,11 @@ class StateMachine:
                 if self.best_bid is not None and self.best_ask is not None:
                     mid_price = (self.best_bid + self.best_ask) / 2
                     print(event["ts"], f"Mid Price: {mid_price}")
-                    if self.shutting_down:
-                        return None  # keep tracking the book, but decide nothing
+                    # Keep tracking the book, but decide nothing while shutting
+                    # down or while the WebSocket isn't open: after a reconnect,
+                    # the book would be stale until fresh messages arrive.
+                    if self.shutting_down or not self.ws_open:
+                        return None
                     if self.order_state == "none":
                         self.order_cloid = self._new_cloid()
                         self.order_state = "placed"

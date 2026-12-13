@@ -43,8 +43,12 @@ after every live session, and over old logs after every strategy change:
 .venv/bin/python check_replay.py logs/session_<...>.jsonl [more logs...]
 ```
 
-For each log it prints `PASS`, `FAIL` (with the first difference) or `SKIP`
-(the log has no action lines). The exit code is 1 if any log failed.
+For each log it prints `PASS` or `FAIL`. A `FAIL` names the first difference,
+plus anything in the log that explains missing actions, such as a crashed
+reader. Only logs from before the current format (no `session_start` event)
+are `SKIP`ped. Every newer log is compared, even one with no action lines, so
+a session that decided actions but never logged them fails. The exit code is 1
+if any log failed.
 
 ## How it fits together
 
@@ -61,6 +65,9 @@ network thread (main.py)                       reader thread (log_reader.py)
 - **The reader thread** follows the log and feeds each event to the state
   machine. The state machine uses only the event's contents: never the clock,
   never anything random. That's what makes replay exact.
+- **If the reader thread crashes**, the network thread notices within 50 ms,
+  logs `reader_dead` with the reason and ends the session: nothing would be
+  deciding, or cancelling, any more.
 - **At shutdown**, the network thread logs `shutdown_requested`, then carries
   out queued actions until the reader confirms it has caught up
   (`reader_handover_done`). Only then does it close the connections. So every
@@ -68,6 +75,8 @@ network thread (main.py)                       reader thread (log_reader.py)
 - **Client order ids** are `0x` + 32 hex digits. The top 64 bits are the `ts`
   of the session's first event and the bottom 64 bits are a counter, so ids
   are unique across sessions and identical in replay.
+- **Every log starts** with `session_start`, which carries the log format
+  version (`log_format`).
 - **Every log event** has `ts`, the wall clock in nanoseconds (comparable with
   exchange timestamps), and `mono_ns`, the monotonic clock (for durations and
   latency). Connection events also carry a `conn_id` (`http_1`, `ws_1`).

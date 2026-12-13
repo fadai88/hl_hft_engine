@@ -1,4 +1,5 @@
 import socket
+import time
 import logger # type: ignore
 
 
@@ -25,6 +26,21 @@ def tcp_open(hostname, port, *, conn_id):
     logger.log("tcp_opened", conn_id=conn_id)
 
     return sock
+
+def recv_until(sock, deadline):
+    """One recv() that gives up at `deadline` (a time.monotonic() value).
+    Returns None on timeout, b"" if the peer closed, otherwise the data. The
+    timeout is removed again afterwards so it never applies to sends."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    sock.settimeout(remaining)
+    try:
+        return sock.recv(65536)
+    except socket.timeout:
+        return None
+    finally:
+        sock.settimeout(None)
 
 def tcp_close(sock_connected, *, conn_id):
     logger.log("tcp_closing", conn_id=conn_id)

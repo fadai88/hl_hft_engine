@@ -3,12 +3,11 @@ import h11, json, time, threading
 import log_reader
 from wsproto.utilities import ProtocolError
 import queue
+import functools
 import actions
 
 HOST = "api.hyperliquid.xyz"
 PORT = 443
-
-action_queue = queue.Queue()
 
 def close_step(step, conn_id, func, *args):
     try:
@@ -28,15 +27,61 @@ def execute_action(trigger_ts, trigger_mono_ns, action):
                reason="dry_run")
 
 
-def drain_actions():
+class ReaderDiedError(Exception):
+    """The reader thread stopped before session_end: nothing is deciding any more."""
+
+
+class Reader:
+    """The reader thread, the queue it puts actions on, and why it died if it did.
+
+    One per session, created in main(), so two sessions in one process (in a
+    test, say) can't share a queue.
+    """
+
+    def __init__(self, log_path):
+        self.queue = queue.Queue()
+        self.error = None  # set if follow_log raised
+        self.thread = threading.Thread(target=self._run, args=(log_path,), name="log_reader")
+
+    def _run(self, log_path):
+        try:
+            log_reader.follow_log(log_path, follow=True, q=self.queue)
+        except BaseException as e:
+            # Only the network thread writes the log, so the reason is kept
+            # here for it to log once it notices this thread has gone.
+            self.error = f"{type(e).__name__}: {e}"
+            raise  # still prints the traceback on stderr
+
+    def start(self):
+        self.thread.start()
+
+    def is_alive(self):
+        return self.thread.is_alive()
+
+    def join(self):
+        self.thread.join()
+
+
+def drain_actions(reader):
     """Called by ws_receive between reads: carry out every action the reader
-    thread has queued so far, without waiting for more."""
+    thread has queued so far, without waiting for more.
+
+    Then check the reader is still running. It only stops by itself at
+    session_end, so if it's gone now it crashed, and nothing is deciding: with
+    real orders, nothing would cancel them. End the session right away. The
+    exception leaves ws_receive, main() logs fatal_error and shuts down.
+    Actions it queued before dying have been carried out above (or are by the
+    handover, if it died a moment after that loop ended).
+    """
     while True:
         try:
-            item = action_queue.get_nowait()
+            item = reader.queue.get_nowait()
         except queue.Empty:
             break
         execute_action(*item)
+    if not reader.is_alive():
+        logger.log("reader_dead", error=reader.error)
+        raise ReaderDiedError(reader.error)
 
 
 # How long shutdown waits for the reader to catch up with shutdown_requested.
@@ -61,12 +106,12 @@ def hand_over_actions(reader):
             logger.log("reader_handover_timeout", timeout=HANDOVER_TIMEOUT)
             return
         try:
-            item = action_queue.get(timeout=min(remaining, HANDOVER_POLL))
+            item = reader.queue.get(timeout=min(remaining, HANDOVER_POLL))
         except queue.Empty:
             # A dead reader will never send the marker; don't wait out the timeout.
             # Anything it queued before dying has already been taken off above.
             if not reader.is_alive():
-                logger.log("reader_dead_at_handover")
+                logger.log("reader_dead_at_handover", error=reader.error)
                 return
             continue
         if item is log_reader.HANDOVER_DONE:
@@ -96,8 +141,7 @@ def main():
 
     # The reader follows the log file in its own thread and stops at session_end.
     # Started after open_log so the file it waits for is guaranteed to appear.
-    reader = threading.Thread(target=log_reader.follow_log, args=(log_path,),
-                              kwargs={"follow": True, "q": action_queue})
+    reader = Reader(log_path)
     reader.start()
 
     # Each name stays None until that object exists, so the finally block knows
@@ -123,7 +167,7 @@ def main():
 
         subscription = {"method": "subscribe", "subscription": {"type": "l2Book", "coin": "BTC", "fast": True}}
         hl_ws.ws_send_text(sock_ws, ssl_obj_ws, outgoing_ws, ws, json.dumps(subscription), conn_id=WS_ID)
-        hl_ws.ws_receive(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws, 30, conn_id=WS_ID, on_idle=drain_actions)
+        hl_ws.ws_receive(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws, 30, conn_id=WS_ID, on_idle=functools.partial(drain_actions, reader))
 
     except BaseException as e:
         # Record why we're shutting down (including Ctrl+C), then let it propagate.

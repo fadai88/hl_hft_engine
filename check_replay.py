@@ -5,6 +5,11 @@
 #
 # Usage: python3 check_replay.py logs/session_<...>.jsonl [more logs...]
 # Exit code: 0 if no file failed (skips don't count), 1 otherwise.
+#
+# Only logs from before the current format (no session_start, no
+# shutdown_requested) are skipped. Every newer log is compared, even if it has
+# no action lines: "0 logged, 2 replayed" is exactly the kind of broken
+# session this check exists to catch.
 import contextlib
 import io
 import json
@@ -19,18 +24,47 @@ import log_reader
 # checked automatically instead of silently ignored.
 NOT_COMPARED = {"ts", "mono_ns", "event", "trigger_mono_ns"}
 
+# Events that explain why a log can legitimately be missing actions. If a
+# check fails, the message names them, so the strategy isn't blamed for it.
+INCIDENT_EVENTS = {
+    "reader_dead": "the reader thread crashed during the session",
+    "reader_dead_at_handover": "the reader thread was dead at shutdown",
+    "reader_handover_timeout": "the reader hadn't caught up when shutdown timed out",
+}
 
-def logged_actions(path):
-    """Every action the live run logged, in file order, without NOT_COMPARED."""
-    result = []
+
+def read_events(path):
+    """Every complete event in the log, in file order."""
+    events = []
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
             if not line.endswith("\n"):
                 break  # a crash cut the last line short; log_reader skips it too
-            event = json.loads(line)
-            if event["event"] == "action":
-                result.append({k: v for k, v in event.items() if k not in NOT_COMPARED})
-    return result
+            events.append(json.loads(line))
+    return events
+
+
+def is_old_format(events):
+    """True for logs from before session_start existed. Logs written between
+    the shutdown handover and session_start have shutdown_requested instead
+    (unless they crashed before it), so they count as current too."""
+    kinds = {e["event"] for e in events}
+    return "session_start" not in kinds and "shutdown_requested" not in kinds
+
+
+def logged_actions(events):
+    """Every action the live run logged, in file order, without NOT_COMPARED."""
+    return [{k: v for k, v in e.items() if k not in NOT_COMPARED}
+            for e in events if e["event"] == "action"]
+
+
+def incidents(events):
+    """Why this log may be missing actions, as readable notes."""
+    kinds = {e["event"] for e in events}
+    notes = [why for kind, why in INCIDENT_EVENTS.items() if kind in kinds]
+    if "session_end" not in kinds:
+        notes.append("the log has no session_end: the process ended abruptly")
+    return notes
 
 
 def replayed_actions(path):
@@ -74,17 +108,20 @@ def compare(logged, replayed):
 
 def check(path):
     """Returns "PASS", "FAIL" or "SKIP", after printing the result for path."""
-    logged = logged_actions(path)
-    if not logged:
-        # Logs from before actions were logged have nothing to compare with,
-        # so there is no point replaying them.
-        print(f"SKIP {path}: no action lines in this log")
+    events = read_events(path)
+    if is_old_format(events):
+        # Written before the current log format: action lines are missing or
+        # use the old integer order ids, so there's nothing valid to compare.
+        print(f"SKIP {path}: log from before session_start (old format)")
         return "SKIP"
+    logged = logged_actions(events)
     difference = compare(logged, replayed_actions(path))
     if difference is None:
         print(f"PASS {path}: {len(logged)} actions match")
         return "PASS"
     print(f"FAIL {path}: {difference}")
+    for note in incidents(events):
+        print(f"     note: {note}")
     return "FAIL"
 
 

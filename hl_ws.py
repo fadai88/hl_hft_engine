@@ -1,9 +1,9 @@
-import ssl, socket, time
+import ssl, time
 from wsproto import WSConnection, ConnectionType
 from wsproto.connection import ConnectionState
 from wsproto.events import Request, AcceptConnection, RejectConnection, CloseConnection, TextMessage, Ping
 from wsproto.utilities import RemoteProtocolError
-import hl_tls, logger
+import hl_tcp, hl_tls, logger
 
 # How long ws_receive may wait for data before calling on_idle again. It bounds
 # how long a queued order can wait to be sent while the market is quiet.
@@ -67,20 +67,6 @@ def _feed_ws(ssl_obj, ws):
             return False
         ws.receive_data(incoming_data)
 
-def _recv_until(sock, deadline):
-    # One recv() that gives up at `deadline`. Returns None on timeout. The
-    # timeout is removed again afterwards so it never applies to sends.
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return None
-    sock.settimeout(remaining)
-    try:
-        return sock.recv(65536)
-    except socket.timeout:
-        return None
-    finally:
-        sock.settimeout(None)
-
 def _log_other_event(event, conn_id, during):
     # Anything we don't act on is still recorded, so nothing on the wire is silent.
     logger.log("ws_unhandled_event", conn_id=conn_id, during=during,
@@ -125,7 +111,7 @@ def ws_receive(sock, ssl_obj, incoming, outgoing, ws, duration, *, conn_id, on_i
             wait_until = deadline
             if on_idle is not None:
                 wait_until = min(deadline, time.monotonic() + IDLE_INTERVAL)
-            data = _recv_until(sock, wait_until)
+            data = hl_tcp.recv_until(sock, wait_until)
             if data is None:
                 if time.monotonic() < deadline:
                     continue  # only the short wait ran out: go round again
@@ -169,7 +155,7 @@ def ws_close(sock, ssl_obj, incoming, outgoing, ws, code=1000, reason="client cl
                 logger.log("ws_close_unacknowledged", conn_id=conn_id, why="tls_closed_by_peer")
                 return
 
-            data = _recv_until(sock, deadline)
+            data = hl_tcp.recv_until(sock, deadline)
             if data is None:
                 logger.log("ws_close_unacknowledged", conn_id=conn_id, why="timeout")
                 return

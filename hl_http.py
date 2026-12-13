@@ -1,5 +1,9 @@
-import ssl, h11
-import hl_tls, logger # type: ignore
+import ssl, time, h11
+import hl_tcp, hl_tls, logger # type: ignore
+
+# How long a whole response may take, from the request being sent to its last
+# byte. Without a limit, a server that goes silent would block recv() forever.
+RESPONSE_TIMEOUT = 10  # seconds
 
 
 class HTTPStatusError(Exception):
@@ -24,14 +28,19 @@ def send_request(sock, ssl_obj, outgoing, conn, path, body, hostname, *, conn_id
     hl_tls.flush_outgoing(sock, outgoing)
 
 
-def read_response(sock, ssl_obj, incoming, conn, *, conn_id):
+def read_response(sock, ssl_obj, incoming, conn, timeout=RESPONSE_TIMEOUT, *, conn_id):
     status_code = None
     body_bytes = b""
     done = False
+    deadline = time.monotonic() + timeout
     # Read response
     while not done:
         try:
-            data = sock.recv(65536)
+            data = hl_tcp.recv_until(sock, deadline)
+            if data is None:
+                logger.log("http_response_timeout", conn_id=conn_id, timeout=timeout,
+                           status_code=status_code, body_bytes_received=len(body_bytes))
+                raise TimeoutError(f"no complete HTTP response within {timeout} s")
             if not data:
                 logger.log("tcp_closed_by_peer", conn_id=conn_id)
                 raise ConnectionError("Connection closed by server")
