@@ -4,9 +4,9 @@ import log_reader
 from wsproto.utilities import ProtocolError
 import queue
 import functools
-import actions
+import config
+import hl_exchange
 
-HOST = "api.hyperliquid.xyz"
 PORT = 443
 
 def close_step(step, conn_id, func, *args):
@@ -14,17 +14,6 @@ def close_step(step, conn_id, func, *args):
         func(*args, conn_id=conn_id)
     except (OSError, ProtocolError) as e:
         logger.log("close_error", conn_id=conn_id, step=step, error_type=type(e).__name__, error=str(e))
-
-
-def execute_action(trigger_ts, trigger_mono_ns, action):
-    """Carry out one action. Dry run for now: log it, send nothing.
-
-    Runs on the network thread, so only this thread ever writes the log.
-    """
-    logger.log("action", **actions.to_dict(action),
-               trigger_ts=trigger_ts, trigger_mono_ns=trigger_mono_ns)
-    logger.log("action_not_sent", kind=type(action).__name__, cloid=action.cloid,
-               reason="dry_run")
 
 
 class ReaderDiedError(Exception):
@@ -41,7 +30,11 @@ class Reader:
     def __init__(self, log_path):
         self.queue = queue.Queue()
         self.error = None  # set if follow_log raised
-        self.thread = threading.Thread(target=self._run, args=(log_path,), name="log_reader")
+        # daemon: if shutdown itself is interrupted (a second Ctrl+C) and never
+        # writes session_end, the process can still exit instead of waiting
+        # for this thread forever.
+        self.thread = threading.Thread(target=self._run, args=(log_path,), name="log_reader",
+                                       daemon=True)
 
     def _run(self, log_path):
         try:
@@ -62,7 +55,7 @@ class Reader:
         self.thread.join()
 
 
-def drain_actions(reader):
+def drain_actions(reader, sender):
     """Called by ws_receive between reads: carry out every action the reader
     thread has queued so far, without waiting for more.
 
@@ -78,7 +71,7 @@ def drain_actions(reader):
             item = reader.queue.get_nowait()
         except queue.Empty:
             break
-        execute_action(*item)
+        sender.execute(*item)  # a failed send raises: the session ends
     if not reader.is_alive():
         logger.log("reader_dead", error=reader.error)
         raise ReaderDiedError(reader.error)
@@ -90,7 +83,7 @@ HANDOVER_TIMEOUT = 2.0  # seconds
 HANDOVER_POLL = 0.05    # seconds between checks that the reader is still alive
 
 
-def hand_over_actions(reader):
+def hand_over_actions(reader, sender):
     """Shutdown handover, run before any connection is closed.
 
     Log shutdown_requested, after which the state machine decides nothing new.
@@ -117,7 +110,13 @@ def hand_over_actions(reader):
         if item is log_reader.HANDOVER_DONE:
             logger.log("reader_handover_done")
             return
-        execute_action(*item)
+        try:
+            sender.execute(*item)
+        except OSError:
+            # Already logged as order_send_failed, and the sender now treats
+            # the connection as closed. Keep going: every remaining action
+            # still gets its action / action_not_sent lines.
+            pass
 
 
 # Every connection gets an id that appears in all of its events, so the log
@@ -136,8 +135,16 @@ def session_log_path():
 
 
 def main():
+    # Before the log exists: bad settings shouldn't leave a session behind.
+    settings = config.load_settings()
+
     log_path = session_log_path()
     logger.open_log(log_path)
+    logger.log("session_config", **settings.loggable())
+    host = settings.host
+    # Orders go over the market-data WebSocket once it's open; until then,
+    # and after it closes, actions are logged as not sent.
+    sender = hl_exchange.OrderSender(settings, asset_index={})
 
     # The reader follows the log file in its own thread and stops at session_end.
     # Started after open_log so the file it waits for is guaranteed to appear.
@@ -150,24 +157,33 @@ def main():
     sock_ws = ssl_obj_ws = incoming_ws = outgoing_ws = ws = None
 
     try:
-        sock_http = hl_tcp.tcp_open(HOST, PORT, conn_id=HTTP_ID)
-        ssl_obj_http, incoming_http, outgoing_http = hl_tls.tls_handshake(sock_http, HOST, conn_id=HTTP_ID)
+        sock_http = hl_tcp.tcp_open(host, PORT, conn_id=HTTP_ID)
+        ssl_obj_http, incoming_http, outgoing_http = hl_tls.tls_handshake(sock_http, host, conn_id=HTTP_ID)
         conn_http = h11.Connection(our_role=h11.CLIENT)
-        hl_http.send_request(sock_http, ssl_obj_http, outgoing_http, conn_http, "/info", b'{"type": "meta"}', HOST, conn_id=HTTP_ID)
+        hl_http.send_request(sock_http, ssl_obj_http, outgoing_http, conn_http, "/info", b'{"type": "meta"}', host, conn_id=HTTP_ID)
         status_code, response_body_bytes = hl_http.read_response(sock_http, ssl_obj_http, incoming_http, conn_http, conn_id=HTTP_ID)
         if status_code != 200:
             raise hl_http.HTTPStatusError(f"HTTP request failed with status code {status_code}")
-        # Not used yet. Its per-coin szDecimals will set the allowed price and
-        # size precision once the strategy trades more than BTC.
         meta = json.loads(response_body_bytes.decode("utf-8"))
+        # A perp's asset number is its position in the universe. (szDecimals,
+        # also in there, will set price and size precision for other coins.)
+        sender.asset_index = {coin["name"]: i for i, coin in enumerate(meta["universe"])}
 
-        sock_ws = hl_tcp.tcp_open(HOST, PORT, conn_id=WS_ID)
-        ssl_obj_ws, incoming_ws, outgoing_ws = hl_tls.tls_handshake(sock_ws, HOST, conn_id=WS_ID)
-        ws = hl_ws.ws_handshake(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, HOST, path="/ws", conn_id=WS_ID)
+        sock_ws = hl_tcp.tcp_open(host, PORT, conn_id=WS_ID)
+        ssl_obj_ws, incoming_ws, outgoing_ws = hl_tls.tls_handshake(sock_ws, host, conn_id=WS_ID)
+        ws = hl_ws.ws_handshake(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, host, path="/ws", conn_id=WS_ID)
+        sender.attach(sock_ws, ssl_obj_ws, outgoing_ws, ws, WS_ID)
 
-        subscription = {"method": "subscribe", "subscription": {"type": "l2Book", "coin": "BTC", "fast": True}}
-        hl_ws.ws_send_text(sock_ws, ssl_obj_ws, outgoing_ws, ws, json.dumps(subscription), conn_id=WS_ID)
-        hl_ws.ws_receive(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws, 30, conn_id=WS_ID, on_idle=functools.partial(drain_actions, reader))
+        subscriptions = [{"type": "l2Book", "coin": "BTC", "fast": True}]
+        if settings.account_address is not None:
+            # Our orders and fills, as the exchange sees them. Must be the main
+            # account's address: the API wallet's would return nothing.
+            subscriptions += [{"type": "orderUpdates", "user": settings.account_address},
+                              {"type": "userFills", "user": settings.account_address}]
+        for subscription in subscriptions:
+            message = {"method": "subscribe", "subscription": subscription}
+            hl_ws.ws_send_text(sock_ws, ssl_obj_ws, outgoing_ws, ws, json.dumps(message), conn_id=WS_ID)
+        hl_ws.ws_receive(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws, 30, conn_id=WS_ID, on_idle=functools.partial(drain_actions, reader, sender))
 
     except BaseException as e:
         # Record why we're shutting down (including Ctrl+C), then let it propagate.
@@ -177,7 +193,11 @@ def main():
     finally:
         # First, while the connections are still open: collect and log every action
         # decided so far. Runs on every exit path, including errors and Ctrl+C.
-        hand_over_actions(reader)
+        try:
+            hand_over_actions(reader, sender)
+        except Exception as e:
+            # Whatever went wrong, the connections below must still be closed.
+            logger.log("handover_error", error_type=type(e).__name__, error=str(e))
 
         if ws is not None:
             close_step("ws_close", WS_ID, hl_ws.ws_close, sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws)

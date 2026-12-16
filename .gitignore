@@ -6,6 +6,7 @@ __pycache__/
 # Load them from the environment or from one of these files.
 .env
 .env.*
+!.env.example
 *.key
 secrets/
 

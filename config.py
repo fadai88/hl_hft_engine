@@ -1,0 +1,111 @@
+# Session settings: which network, whether orders are really sent, and the
+# API wallet that signs them.
+#
+# Read from the environment, then from a .env file in this folder for names
+# the environment doesn't set. .env is in .gitignore: the key must never be
+# committed (the repository is public). See .env.example for the names.
+import os
+from dataclasses import dataclass
+from typing import Optional
+
+import hl_sign
+
+NETWORKS = {
+    "testnet": "api.hyperliquid-testnet.xyz",
+    "mainnet": "api.hyperliquid.xyz",
+}
+
+
+class ConfigError(Exception):
+    """The settings are missing, malformed or unsafe: the session must not start."""
+
+
+@dataclass(frozen=True)
+class Settings:
+    network: str
+    host: str
+    is_mainnet: bool
+    dry_run: bool
+    dry_run_reason: Optional[str]   # why orders aren't sent, if they aren't
+    api_wallet: object              # eth_account LocalAccount, or None in a dry run
+    account_address: Optional[str]  # main account: the one whose orders we follow
+
+    def loggable(self):
+        """Everything safe to write to the log. The key is never part of it."""
+        return {
+            "network": self.network,
+            "host": self.host,
+            "dry_run": self.dry_run,
+            "dry_run_reason": self.dry_run_reason,
+            "api_wallet_address": self.api_wallet.address if self.api_wallet else None,
+            "account_address": self.account_address,
+        }
+
+
+def read_env_file(path):
+    """KEY=VALUE lines; blank lines and # comments ignored; optional quotes."""
+    values = {}
+    if not os.path.exists(path):
+        return values
+    with open(path, "r", encoding="utf-8") as f:
+        for number, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" not in line:
+                # Don't echo the line: it might be a key pasted without a name.
+                raise ConfigError(f"{path} line {number}: expected NAME=VALUE")
+            name, value = line.split("=", 1)
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            values[name.strip()] = value
+    return values
+
+
+def load_settings(env_path=".env"):
+    file_values = read_env_file(env_path)
+
+    def get(name):
+        value = os.environ.get(name, file_values.get(name, ""))
+        return value.strip() or None
+
+    network = (get("HL_NETWORK") or "testnet").lower()
+    if network not in NETWORKS:
+        raise ConfigError(f"HL_NETWORK must be one of {sorted(NETWORKS)}, not {network!r}")
+    is_mainnet = network == "mainnet"
+
+    account_address = get("HL_ACCOUNT_ADDRESS")
+    if account_address is not None and not (account_address.startswith("0x") and len(account_address) == 42):
+        raise ConfigError("HL_ACCOUNT_ADDRESS must be a 0x-prefixed 40-hex-digit address")
+
+    key = get("HL_API_PRIVATE_KEY")
+    api_wallet = None
+    if key is not None:
+        try:
+            api_wallet = hl_sign.load_account(key)
+        except Exception:
+            # Never include the key, or the library's message about it, in an error.
+            raise ConfigError("HL_API_PRIVATE_KEY is not a valid private key") from None
+
+    if get("HL_DRY_RUN") in ("1", "true", "yes"):
+        dry_run_reason = "HL_DRY_RUN"
+    elif api_wallet is None:
+        dry_run_reason = "no_api_key"
+    else:
+        dry_run_reason = None
+    dry_run = dry_run_reason is not None
+
+    if not dry_run:
+        if account_address is None:
+            # The API wallet only signs; orders and fills belong to the main
+            # account, and without its address we can't follow them.
+            raise ConfigError("HL_ACCOUNT_ADDRESS (the main account) is required to send orders")
+        if is_mainnet and get("HL_ALLOW_MAINNET") != "1":
+            raise ConfigError("sending orders on mainnet needs HL_ALLOW_MAINNET=1 "
+                              "(not yet: order states and shutdown cancels come first)")
+
+    return Settings(network=network, host=NETWORKS[network], is_mainnet=is_mainnet,
+                    dry_run=dry_run, dry_run_reason=dry_run_reason,
+                    api_wallet=api_wallet if not dry_run else None,
+                    account_address=account_address)

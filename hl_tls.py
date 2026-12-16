@@ -6,12 +6,28 @@ import hl_tcp, logger # type: ignore
 HANDSHAKE_TIMEOUT = 10  # seconds
 
 
-def flush_outgoing(sock, outgoing):
-    while True:
-        data = outgoing.read()
-        if not data:
-            break
-        sock.sendall(data)
+# How long one flush of outgoing bytes may take. A few hundred bytes never fill
+# a healthy connection's send buffer, so running out means the connection is
+# dead, not slow.
+SEND_TIMEOUT = 2  # seconds
+
+
+def flush_outgoing(sock, outgoing, timeout=SEND_TIMEOUT):
+    # Restores the socket's previous timeout afterwards: tls_close relies on
+    # its own 5 s timeout for the recv that follows a flush.
+    previous = sock.gettimeout()
+    sock.settimeout(timeout)
+    try:
+        while True:
+            data = outgoing.read()
+            if not data:
+                break
+            sock.sendall(data)
+    except socket.timeout:
+        # sendall may have sent part of the data: the stream is now unusable.
+        raise TimeoutError(f"send not finished within {timeout} s: connection lost") from None
+    finally:
+        sock.settimeout(previous)
 
 def tls_handshake(sock, hostname, timeout=HANDSHAKE_TIMEOUT, *, conn_id):
     context = ssl.create_default_context()

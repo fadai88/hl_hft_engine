@@ -8,8 +8,10 @@ Every run writes one JSON-lines log, and the log is the single source of truth.
 The strategy (a state machine) only ever reads the log. So any session can be
 replayed offline, and replay reaches exactly the decisions the live run made.
 
-**Status:** dry run. The strategy decides orders and they are logged, but
-nothing is sent to the exchange yet.
+**Status:** orders are signed and sent on **testnet** when an API wallet key
+is configured, and otherwise logged as a dry run. Next: order states that
+follow the exchange's replies, and cancelling resting orders at shutdown.
+Until both exist, sending on mainnet is refused.
 
 ## Setup
 
@@ -18,10 +20,26 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
+## Configuration
+
+Settings come from the environment, or from a `.env` file in this folder
+(ignored by git). Copy `.env.example` to `.env` and fill it in:
+
+| Name | Meaning |
+|---|---|
+| `HL_NETWORK` | `testnet` (default) or `mainnet` |
+| `HL_ACCOUNT_ADDRESS` | your main account: the one whose orders and fills are followed |
+| `HL_API_PRIVATE_KEY` | the API wallet's key; empty means a dry run |
+| `HL_DRY_RUN` | `1` forces a dry run |
+| `HL_ALLOW_MAINNET` | `1` is required to send on mainnet (refused for now) |
+
+Bad or unsafe settings stop the program before a session log is created.
+
 ## Running
 
-**Live session** (connects to the Hyperliquid mainnet API, subscribes to the
-BTC order book for 30 seconds, sends no orders):
+**Live session** (connects to the configured network, subscribes to the BTC
+order book and, if an account is set, to its order updates and fills, for 30
+seconds; sends orders only with an API wallet key):
 
 ```bash
 .venv/bin/python main.py
@@ -34,6 +52,13 @@ It prints the actions the strategy decides:
 
 ```bash
 .venv/bin/python offline_test.py logs/session_<...>.jsonl
+```
+
+**Signing test**, against the official SDK's test vectors. Run it after any
+change to `hl_sign.py`:
+
+```bash
+.venv/bin/python test_hl_sign.py
 ```
 
 **Check** that a replay reaches the same actions the live run logged. Run it
@@ -62,6 +87,14 @@ network thread (main.py)                       reader thread (log_reader.py)
 - **Only the network thread writes the log.** It logs every connection event
   and every message received. It also logs each action it takes off the
   queue, before carrying it out.
+- **Sending an order** happens on the network thread: it picks a nonce (unix
+  ms, strictly increasing), signs the action, logs `order_sent` (cloid, post
+  id, nonce), then sends it as a WebSocket `post` message. The exchange's
+  reply comes back on the `post` channel with the same id and is logged like
+  any other message, so nothing waits for it. A Place carries `expiresAfter`
+  (5 s), so a late one is rejected rather than executed on a stale book.
+  None of this feeds back into decisions except through the log, so replay
+  stays exact.
 - **The reader thread** follows the log and feeds each event to the state
   machine. The state machine uses only the event's contents: never the clock,
   never anything random. That's what makes replay exact.
@@ -86,6 +119,10 @@ network thread (main.py)                       reader thread (log_reader.py)
 | File | What it does |
 |---|---|
 | `main.py` | Live session: opens the connections, runs the receive loop, carries out actions, runs the shutdown handover and closes every layer politely. |
+| `config.py` | Loads settings from the environment and `.env`; refuses unsafe ones. |
+| `hl_exchange.py` | `OrderSender`: nonce, post id, signing and sending of each action, or the reason it isn't sent. |
+| `hl_sign.py` | Builds exchange actions (order, cancel by cloid, schedule cancel) and signs them (msgpack, keccak, EIP-712). |
+| `test_hl_sign.py` | Checks `hl_sign` against the official SDK's signing test vectors. |
 | `hl_tcp.py` | TCP connect and close, with DNS resolution logged. |
 | `hl_tls.py` | TLS over `MemoryBIO`: handshake, flushing outgoing bytes, close_notify. |
 | `hl_http.py` | One HTTP/1.1 request and response with `h11`. |

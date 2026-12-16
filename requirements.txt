@@ -1,3 +1,8 @@
 # Python 3.8+. Install with: python3 -m pip install -r requirements.txt
+# (With an old pip, install "wheel" first, or some dependencies of eth-account
+# fall back to a slower legacy install.)
 h11==0.16.0
 wsproto==1.2.0
+# Signing exchange actions (secp256k1, EIP-712, keccak) and their serialization.
+eth-account==0.13.7
+msgpack==1.1.1
