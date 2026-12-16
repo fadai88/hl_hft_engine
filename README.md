@@ -9,9 +9,10 @@ The strategy (a state machine) only ever reads the log. So any session can be
 replayed offline, and replay reaches exactly the decisions the live run made.
 
 **Status:** orders are signed and sent on **testnet** when an API wallet key
-is configured, and otherwise logged as a dry run. Next: order states that
-follow the exchange's replies, and cancelling resting orders at shutdown.
-Until both exist, sending on mainnet is refused.
+is configured, and otherwise logged as a dry run. Order states follow the
+exchange's replies. Next: cancelling resting orders at shutdown, and the
+exchange-side dead man's switch (`scheduleCancel`). Until both exist, sending
+on mainnet is refused.
 
 ## Setup
 
@@ -54,11 +55,13 @@ It prints the actions the strategy decides:
 .venv/bin/python offline_test.py logs/session_<...>.jsonl
 ```
 
-**Signing test**, against the official SDK's test vectors. Run it after any
-change to `hl_sign.py`:
+**Tests:** signing, against the official SDK's test vectors (run after any
+change to `hl_sign.py`), and order states, over every message sequence that
+matters (run after any change to `orders.py`):
 
 ```bash
 .venv/bin/python test_hl_sign.py
+.venv/bin/python test_orders.py
 ```
 
 **Check** that a replay reaches the same actions the live run logged. Run it
@@ -95,6 +98,14 @@ network thread (main.py)                       reader thread (log_reader.py)
   (5 s), so a late one is rejected rather than executed on a stale book.
   None of this feeds back into decisions except through the log, so replay
   stays exact.
+- **Order states** (`orders.py`) move only on logged events: our own
+  request, then `action_not_sent`, `order_sent`, the `post` replies,
+  `orderUpdates` and `userFills`. An order is `place_requested`, `resting`,
+  `cancel_requested` or `unknown` (no reply within 10 s, by `mono_ns`) until
+  it reaches a final state: `filled`, `cancelled`, `rejected` or `not_sent`.
+  The same news can arrive twice and in either order: repeats change
+  nothing, and nothing leaves a final state. The strategy decides from these
+  states, never from what it merely asked for.
 - **The reader thread** follows the log and feeds each event to the state
   machine. The state machine uses only the event's contents: never the clock,
   never anything random. That's what makes replay exact.
@@ -129,7 +140,9 @@ network thread (main.py)                       reader thread (log_reader.py)
 | `hl_ws.py` | WebSocket handshake, send, receive loop (pings, server close, idle callback), polite close. |
 | `logger.py` | Writes the session log: one JSON object per line, flushed immediately. |
 | `log_reader.py` | Follows a log file (live) or reads a finished one (replay) and feeds it to the state machine. |
-| `state_machine.py` | The strategy. For now, a test rule: one BTC buy 10% below the best bid, cancelled after 10 book updates. |
+| `state_machine.py` | The strategy. For now, a test rule: one BTC buy 10% below the best bid, cancelled after 10 book updates once the exchange reports it resting. |
+| `orders.py` | Order states, driven by logged events only. |
+| `test_orders.py` | Order-state cases: replies in either order, duplicates, rejections, failed cancels, fills, timeouts. |
 | `actions.py` | The `Place` and `Cancel` actions, and `to_dict`, their logged form. |
 | `offline_test.py` | Replays a log and prints the decisions. |
 | `check_replay.py` | Compares replayed actions with the logged ones. |

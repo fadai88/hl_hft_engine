@@ -1,0 +1,226 @@
+# Order states, driven only by events in the log.
+#
+# The state machine records its own requests (place_requested,
+# cancel_requested); everything after that comes from what the network thread
+# logged: action_not_sent, order_sent, and the exchange's messages on the
+# "post", "orderUpdates" and "userFills" channels. So a replay reaches exactly
+# the same states at exactly the same events as the live run.
+#
+#   place_requested --reply/update--> resting --fill--> filled
+#        |                              |
+#        +--> rejected / not_sent       +--cancel--> cancel_requested --> cancelled
+#        |                                                  |
+#        +--(no news for REPLY_TIMEOUT_NS)--> unknown       +--(cancel failed)--> back to
+#                                                                where it was
+#
+# Rules:
+# - filled, cancelled, rejected and not_sent are final: nothing moves an order
+#   out of them. The same news can arrive twice (post reply and orderUpdates),
+#   in either order, so every transition is idempotent.
+# - A late "open" doesn't undo a cancel request: cancel_requested stays until
+#   the cancel's own outcome arrives.
+# - unknown isn't final: a reply that turns up late still moves the order on.
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Optional
+
+PLACE_REQUESTED = "place_requested"
+RESTING = "resting"
+CANCEL_REQUESTED = "cancel_requested"
+UNKNOWN = "unknown"
+FILLED = "filled"
+CANCELLED = "cancelled"
+REJECTED = "rejected"
+NOT_SENT = "not_sent"
+FINAL = {FILLED, CANCELLED, REJECTED, NOT_SENT}
+REQUESTED = {PLACE_REQUESTED, CANCEL_REQUESTED}
+
+# A request with no news at all for this long becomes unknown. Measured with
+# the events' mono_ns, never the clock, so replay times out at the same event.
+# Real orders are answered in about 1 s on testnet.
+REPLY_TIMEOUT_NS = 10_000_000_000
+
+
+@dataclass
+class Order:
+    cloid: str
+    coin: str
+    is_buy: bool
+    price: Decimal
+    size: Decimal
+    state: str = PLACE_REQUESTED
+    requested_mono_ns: Optional[int] = None  # when the pending request was decided
+    oid: Optional[int] = None                # the exchange's id, once it tells us
+    filled_size: Decimal = Decimal(0)
+    cancel_attempts: int = 0
+    state_before_cancel: Optional[str] = None
+    last_error: Optional[str] = None
+    fill_ids: set = field(default_factory=set)  # tids already counted
+
+
+class OrderTracker:
+    def __init__(self):
+        self.orders = {}    # cloid -> Order
+        self.by_oid = {}    # oid -> Order, once the exchange has given one
+        self.post_ids = {}  # post id -> (cloid, "Place" | "Cancel"), from order_sent
+
+    # --- our own requests (called by the strategy when it decides) ---
+
+    def place_requested(self, place, mono_ns):
+        self.orders[place.cloid] = Order(place.cloid, place.coin, place.is_buy, place.price,
+                                         place.size, requested_mono_ns=mono_ns)
+
+    def cancel_requested(self, cloid, mono_ns):
+        order = self.orders[cloid]
+        order.state_before_cancel = order.state
+        order.state = CANCEL_REQUESTED
+        order.requested_mono_ns = mono_ns
+        order.cancel_attempts += 1
+
+    def open_orders(self):
+        """Orders that may still be live on the exchange."""
+        return [o for o in self.orders.values() if o.state not in FINAL]
+
+    # --- everything else comes from the log ---
+
+    def on_event(self, event, payload=None):
+        """Apply one logged event. `payload` is the parsed JSON of a
+        ws_receive message. Returns the transitions it caused, as
+        (cloid, old_state, new_state, why) tuples."""
+        changes = []
+        kind = event["event"]
+        if kind == "action_not_sent":
+            self._not_sent(event, changes)
+        elif kind == "order_sent":
+            self.post_ids[event["post_id"]] = (event["cloid"], event["kind"])
+        elif kind == "ws_receive" and payload is not None:
+            channel = payload.get("channel")
+            if channel == "post":
+                self._post_reply(payload["data"], changes)
+            elif channel == "orderUpdates":
+                self._order_updates(payload["data"], changes)
+            elif channel == "userFills":
+                self._user_fills(payload["data"], changes)
+        self._timeouts(event.get("mono_ns"), changes)
+        return changes
+
+    def _move(self, order, new_state, why, changes):
+        old = order.state
+        if old in FINAL or old == new_state:
+            return  # final states never change; repeated news changes nothing
+        if old == CANCEL_REQUESTED and new_state == RESTING:
+            return  # older news than our cancel: wait for the cancel's outcome
+        order.state = new_state
+        if new_state not in REQUESTED:
+            order.requested_mono_ns = None
+        changes.append((order.cloid, old, new_state, why))
+
+    def _cancel_failed(self, order, why, changes):
+        """The cancel request itself failed: the order is where it was before.
+        If it has since filled or been cancelled, the update that says so
+        moves it on (or already has, and this changes nothing)."""
+        order.last_error = why
+        if order.state != CANCEL_REQUESTED:
+            return
+        old = order.state
+        order.state = order.state_before_cancel or RESTING
+        order.requested_mono_ns = None
+        changes.append((order.cloid, old, order.state, f"cancel failed: {why}"))
+
+    def _set_oid(self, order, oid):
+        if oid is not None and order.oid is None:
+            order.oid = oid
+            self.by_oid[oid] = order
+
+    def _not_sent(self, event, changes):
+        order = self.orders.get(event.get("cloid"))
+        if order is None:
+            return
+        why = f"not sent: {event.get('reason')}"
+        if event.get("kind") == "Place":
+            self._move(order, NOT_SENT, why, changes)
+        else:
+            self._cancel_failed(order, why, changes)
+
+    def _post_reply(self, data, changes):
+        cloid, kind = self.post_ids.get(data.get("id"), (None, None))
+        order = self.orders.get(cloid)
+        if order is None:
+            return
+        response = data.get("response", {})
+        payload = response.get("payload")
+        # Failure of the request as a whole: an "error" envelope, or status
+        # "err" with a text reason (e.g. unknown signer, bad nonce).
+        if response.get("type") == "error" or not isinstance(payload, dict) or payload.get("status") != "ok":
+            why = payload.get("response") if isinstance(payload, dict) else payload
+            if kind == "Place":
+                order.last_error = str(why)
+                self._move(order, REJECTED, f"request failed: {why}", changes)
+            else:
+                self._cancel_failed(order, f"request failed: {why}", changes)
+            return
+        inner = payload.get("response", {})
+        statuses = inner.get("data", {}).get("statuses", [])
+        status = statuses[0] if statuses else None
+        if inner.get("type") == "order" and isinstance(status, dict):
+            if "resting" in status:
+                self._set_oid(order, status["resting"].get("oid"))
+                self._move(order, RESTING, "post reply: resting", changes)
+            elif "filled" in status:
+                self._set_oid(order, status["filled"].get("oid"))
+                order.filled_size = max(order.filled_size, Decimal(status["filled"]["totalSz"]))
+                self._move(order, FILLED, "post reply: filled", changes)
+            elif "error" in status:
+                order.last_error = status["error"]
+                self._move(order, REJECTED, f"post reply: {status['error']}", changes)
+        elif inner.get("type") == "cancel":
+            if status == "success":
+                self._move(order, CANCELLED, "post reply: cancel success", changes)
+            elif isinstance(status, dict) and "error" in status:
+                self._cancel_failed(order, status["error"], changes)
+
+    def _order_updates(self, updates, changes):
+        for update in updates:
+            info = update.get("order", {})
+            order = self.orders.get(info.get("cloid"))
+            if order is None:
+                continue  # not one of this session's orders
+            self._set_oid(order, info.get("oid"))
+            status = update.get("status", "")
+            why = f"orderUpdates: {status}"
+            if status == "open":
+                self._move(order, RESTING, why, changes)
+            elif status == "filled":
+                self._move(order, FILLED, why, changes)
+            elif "cancel" in status.lower():
+                # canceled, and the exchange's own cancels: scheduledCancel
+                # (the dead man's switch), marginCanceled, selfTradeCanceled, ...
+                self._move(order, CANCELLED, why, changes)
+            elif "rejected" in status.lower():
+                # rejected, tickRejected, perpMarginRejected, ...
+                self._move(order, REJECTED, why, changes)
+            # Anything else (e.g. "triggered") doesn't change our state.
+
+    def _user_fills(self, data, changes):
+        if data.get("isSnapshot"):
+            return  # fills from before this session: none can be ours
+        for fill in data.get("fills", []):
+            order = self.by_oid.get(fill.get("oid"))
+            if order is None or fill.get("tid") in order.fill_ids:
+                continue  # not ours, or a fill already counted
+            order.fill_ids.add(fill.get("tid"))
+            order.filled_size += Decimal(fill["sz"])
+            if order.filled_size >= order.size:
+                self._move(order, FILLED, "userFills: fully filled", changes)
+
+    def _timeouts(self, mono_ns, changes):
+        if mono_ns is None:
+            return  # logs from before mono_ns existed
+        for order in self.orders.values():
+            if (order.state in REQUESTED and order.requested_mono_ns is not None
+                    and mono_ns - order.requested_mono_ns > REPLY_TIMEOUT_NS):
+                old = order.state
+                order.state = UNKNOWN
+                order.requested_mono_ns = None
+                changes.append((order.cloid, old, UNKNOWN,
+                                f"no reply within {REPLY_TIMEOUT_NS // 1_000_000_000} s"))
