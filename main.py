@@ -6,6 +6,7 @@ from wsproto.utilities import ProtocolError
 import queue
 import functools
 import config
+import dead_mans_switch
 import hl_exchange
 
 PORT = 443
@@ -56,7 +57,7 @@ class Reader:
         self.thread.join()
 
 
-def drain_actions(reader, sender):
+def drain_actions(reader, sender, switch):
     """Called by ws_receive between reads: carry out every action the reader
     thread has queued so far, without waiting for more.
 
@@ -76,6 +77,9 @@ def drain_actions(reader, sender):
     if not reader.is_alive():
         logger.log("reader_dead", error=reader.error)
         raise ReaderDiedError(reader.error)
+    # Renew the dead man's switch when due; a failed or unconfirmed set
+    # raises DeadMansSwitchError, which ends the session the same way.
+    switch.tick()
 
 
 # How long shutdown may take: long enough for an order still in flight to be
@@ -96,12 +100,12 @@ def _execute_during_handover(sender, item):
         pass
 
 
-def hand_over_actions(reader, sender, ws_handles):
+def hand_over_actions(reader, sender, ws_handles, switch):
     """Shutdown handover, run before any connection is closed.
 
     Log shutdown_requested. From then on the state machine places nothing and
     cancels whatever is still open. Carry out its actions until the reader's
-    HANDOVER_DONE marker says it's finished (every order final, or out of
+    HandoverDone marker says it's finished (every order final, or out of
     cancel attempts). The queue is FIFO, so by then every action it decided
     has been carried out and logged.
 
@@ -112,10 +116,13 @@ def hand_over_actions(reader, sender, ws_handles):
 
     `ws_handles` is (sock, ssl_obj, incoming, outgoing, ws), or None if the
     WebSocket was never opened.
+
+    Returns the HandoverDone marker, or None if the reader never sent it
+    (timeout, dead reader).
     """
     logger.log("shutdown_requested")
     deadline = time.monotonic() + HANDOVER_TIMEOUT
-    done = False
+    done = None
 
     def take_actions():
         """on_idle for ws_receive: True stops receiving."""
@@ -125,8 +132,8 @@ def hand_over_actions(reader, sender, ws_handles):
                 item = reader.queue.get_nowait()
             except queue.Empty:
                 break
-            if item is log_reader.HANDOVER_DONE:
-                done = True
+            if isinstance(item, log_reader.HandoverDone):
+                done = item
                 return True
             _execute_during_handover(sender, item)
         return not reader.is_alive()  # a dead reader will never send the marker
@@ -134,18 +141,19 @@ def hand_over_actions(reader, sender, ws_handles):
     if (ws_handles is not None and ws_handles[4].state is ConnectionState.OPEN
             and sender.connection is not None):
         try:
-            hl_ws.ws_receive(*ws_handles, HANDOVER_TIMEOUT, conn_id=WS_ID, on_idle=take_actions)
+            hl_ws.ws_receive(*ws_handles, HANDOVER_TIMEOUT, conn_id=WS_ID, on_idle=take_actions,
+                             on_message=switch.on_message)
         except (OSError, ProtocolError) as e:
             # The connection broke mid-handover: carry on below without it.
             logger.log("handover_receive_error", error_type=type(e).__name__, error=str(e))
 
     # Without a connection, or after receiving stopped for any reason other
     # than the marker: wait on the queue alone, until the same deadline.
-    while not done:
+    while done is None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             logger.log("reader_handover_timeout", timeout=HANDOVER_TIMEOUT)
-            return
+            return None
         try:
             item = reader.queue.get(timeout=min(remaining, HANDOVER_POLL))
         except queue.Empty:
@@ -153,13 +161,46 @@ def hand_over_actions(reader, sender, ws_handles):
             # Anything it queued before dying has already been taken off above.
             if not reader.is_alive():
                 logger.log("reader_dead_at_handover", error=reader.error)
-                return
+                return None
             continue
-        if item is log_reader.HANDOVER_DONE:
-            done = True
+        if isinstance(item, log_reader.HandoverDone):
+            done = item
         else:
             _execute_during_handover(sender, item)
-    logger.log("reader_handover_done")
+    logger.log("reader_handover_done", all_orders_final=done.all_final)
+    return done
+
+
+# How long to wait for the exchange to confirm clearing the dead man's switch.
+CLEAR_TIMEOUT = 5.0  # seconds
+
+
+def finish_dead_mans_switch(switch, sender, ws_handles, handover):
+    """After the handover: clear the switch if no order can still be open,
+    otherwise leave it armed so the exchange cancels what's left."""
+    if not switch.enabled:
+        return
+    def left_armed(reason):
+        logger.log("dead_mans_switch_left_armed", reason=reason, until=switch.armed_until)
+    if not switch.may_be_armed():
+        logger.log("dead_mans_switch_not_armed")  # nothing to clear
+        return
+    if handover is None or not handover.all_final:
+        left_armed("orders may still be open")
+        return
+    if (ws_handles is None or ws_handles[4].state is not ConnectionState.OPEN
+            or sender.connection is None):
+        left_armed("no connection to clear it on")
+        return
+    try:
+        answered = switch.clear()
+        hl_ws.ws_receive(*ws_handles, CLEAR_TIMEOUT, conn_id=WS_ID, on_idle=answered,
+                         on_message=switch.on_message)
+    except (OSError, ProtocolError) as e:
+        left_armed(f"clear failed: {type(e).__name__}: {e}")
+        return
+    if not switch.cleared:
+        left_armed("clear not confirmed")
 
 
 # Every connection gets an id that appears in all of its events, so the log
@@ -188,6 +229,7 @@ def main():
     # Orders go over the market-data WebSocket once it's open; until then,
     # and after it closes, actions are logged as not sent.
     sender = hl_exchange.OrderSender(settings, asset_index={})
+    switch = dead_mans_switch.DeadMansSwitch(sender)  # disabled in a dry run
 
     # The reader follows the log file in its own thread and stops at session_end.
     # Started after open_log so the file it waits for is guaranteed to appear.
@@ -226,7 +268,13 @@ def main():
         for subscription in subscriptions:
             message = {"method": "subscribe", "subscription": subscription}
             hl_ws.ws_send_text(sock_ws, ssl_obj_ws, outgoing_ws, ws, json.dumps(message), conn_id=WS_ID)
-        hl_ws.ws_receive(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws, 30, conn_id=WS_ID, on_idle=functools.partial(drain_actions, reader, sender))
+        # Sent before any order. Its reply arrives in the receive loop below
+        # (about 1 s later, so the first order may already be out): tick()
+        # ends the session if it's refused or unanswered, except for the
+        # exchange's volume requirement, which only makes it unavailable.
+        switch.arm()
+        hl_ws.ws_receive(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws, 30, conn_id=WS_ID, on_idle=functools.partial(drain_actions, reader, sender, switch),
+                         on_message=switch.on_message)
 
     except BaseException as e:
         # Record why we're shutting down (including Ctrl+C), then let it propagate.
@@ -238,7 +286,8 @@ def main():
         # decided so far. Runs on every exit path, including errors and Ctrl+C.
         try:
             ws_handles = (sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws) if ws is not None else None
-            hand_over_actions(reader, sender, ws_handles)
+            handover = hand_over_actions(reader, sender, ws_handles, switch)
+            finish_dead_mans_switch(switch, sender, ws_handles, handover)
         except Exception as e:
             # Whatever went wrong, the connections below must still be closed.
             logger.log("handover_error", error_type=type(e).__name__, error=str(e))

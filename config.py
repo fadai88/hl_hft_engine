@@ -102,8 +102,11 @@ def load_settings(env_path=".env"):
             # account, and without its address we can't follow them.
             raise ConfigError("HL_ACCOUNT_ADDRESS (the main account) is required to send orders")
         if is_mainnet and get("HL_ALLOW_MAINNET") != "1":
-            raise ConfigError("sending orders on mainnet needs HL_ALLOW_MAINNET=1 "
-                              "(not yet: the exchange-side dead man's switch comes first)")
+            raise ConfigError(
+                "sending orders on mainnet needs HL_ALLOW_MAINNET=1. Setting it means you "
+                "accept that if the process is killed hard (kill -9, power loss), resting "
+                "orders stay open unless the exchange's dead man's switch is available, "
+                "which needs $1M of traded volume")
 
     return Settings(network=network, host=NETWORKS[network], is_mainnet=is_mainnet,
                     dry_run=dry_run, dry_run_reason=dry_run_reason,

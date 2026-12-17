@@ -145,6 +145,10 @@ class StateMachine:
                 cancels.append(actions.Cancel(order.coin, order.cloid))
         return cancels
 
+    def all_orders_final(self):
+        """True if no order can still be open on the exchange."""
+        return all(order.state in orders.FINAL for order in self.orders.orders.values())
+
     def shutdown_complete(self):
         """True once shutdown has nothing left to wait for: every order is
         final, or has used all its cancel attempts and no request is in

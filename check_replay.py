@@ -82,7 +82,7 @@ def replayed_actions(path):
             item = q.get_nowait()
         except queue.Empty:
             break
-        if item is log_reader.HANDOVER_DONE:
+        if isinstance(item, log_reader.HandoverDone):
             continue  # the shutdown marker, not an action
         trigger_ts, _trigger_mono_ns, action = item
         result.append({**actions.to_dict(action), "trigger_ts": trigger_ts})

@@ -81,8 +81,30 @@ class OrderSender:
             return
 
         wire_action = self._wire_action(action)
+        expires_after = None
+        if isinstance(action, actions.Place):
+            expires_after = time.time_ns() // 1_000_000 + PLACE_EXPIRES_AFTER_MS
+        # order_sent links post_id (in the reply) to cloid (in the decision).
+        self._post(wire_action, expires_after, "order_sent", "order_send_failed",
+                   kind=kind, cloid=action.cloid)
+
+    def send_schedule_cancel(self, time_ms):
+        """Set the exchange's dead man's switch to time_ms (unix ms), or clear
+        it with None. Returns the post id, to match the exchange's reply."""
+        if self.settings.dry_run or not self._connection_open():
+            raise ConnectionError("no open connection to send scheduleCancel on")
+        return self._post(hl_sign.schedule_cancel_action(time_ms), None,
+                          "schedule_cancel_sent", "schedule_cancel_send_failed", time=time_ms)
+
+    def _post(self, wire_action, expires_after, sent_event, failed_event, **fields):
+        """Sign wire_action with a fresh nonce and send it as a WebSocket post.
+
+        Logs sent_event (with `fields`, the post id and the nonce) before
+        sending. The full request, signature included, is in the ws_send
+        event right after; a signature is safe to log, it can't be used to
+        sign anything else. A failed send logs failed_event and raises.
+        """
         nonce = self._next_nonce()
-        expires_after = nonce + PLACE_EXPIRES_AFTER_MS if isinstance(action, actions.Place) else None
         signature = hl_sign.sign_action(self.settings.api_wallet, wire_action, nonce,
                                         self.settings.is_mainnet, expires_after=expires_after)
         payload = {"action": wire_action, "nonce": nonce, "signature": signature}
@@ -92,20 +114,17 @@ class OrderSender:
         self.next_post_id += 1
         request = {"method": "post", "id": post_id, "request": {"type": "action", "payload": payload}}
 
-        # Links post_id (in the reply) to cloid (in the decision). The full
-        # request, signature included, is in the ws_send event right after.
-        # A signature is safe to log: it can't be used to sign anything else.
-        logger.log("order_sent", kind=kind, cloid=action.cloid, post_id=post_id,
-                   nonce=nonce, expires_after=expires_after)
+        logger.log(sent_event, **fields, post_id=post_id, nonce=nonce, expires_after=expires_after)
         sock, ssl_obj, outgoing, ws, conn_id = self.connection
         try:
             hl_ws.ws_send_text(sock, ssl_obj, outgoing, ws, json.dumps(request), conn_id=conn_id)
         except OSError as e:
             # Timeout or reset: part of the request may be on the wire, so the
-            # stream can't be used again. Later actions see connection_closed.
+            # stream can't be used again. Later requests see connection_closed.
             # Whether this one reached the exchange is unknown until its
-            # orderUpdates (or nothing) arrives.
+            # effect (an orderUpdates, say) arrives, or doesn't.
             self.connection = None
-            logger.log("order_send_failed", kind=kind, cloid=action.cloid, post_id=post_id,
+            logger.log(failed_event, **fields, post_id=post_id,
                        error_type=type(e).__name__, error=str(e))
             raise
+        return post_id

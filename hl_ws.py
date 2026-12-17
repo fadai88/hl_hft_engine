@@ -80,7 +80,14 @@ def _log_other_event(event, conn_id, during):
     logger.log("ws_unhandled_event", conn_id=conn_id, during=during,
                ws_event=type(event).__name__, detail=repr(event))
 
-def ws_receive(sock, ssl_obj, incoming, outgoing, ws, duration, *, conn_id, on_idle=None):
+def ws_receive(sock, ssl_obj, incoming, outgoing, ws, duration, *, conn_id, on_idle=None, on_message=None):
+    """Receive and log messages until `duration` passes or the server closes.
+
+    on_idle() runs between reads, at least every IDLE_INTERVAL; a true return
+    value stops receiving. on_message(text) runs for each complete text
+    message, after it's logged: for the network thread's own bookkeeping
+    (the state machine reads messages from the log, never from here).
+    """
     chunks = []
     deadline = time.monotonic() + duration
     try:
@@ -97,8 +104,11 @@ def ws_receive(sock, ssl_obj, incoming, outgoing, ws, duration, *, conn_id, on_i
                 elif isinstance(event, TextMessage):
                     chunks.append(event.data)
                     if event.message_finished:
-                        logger.log("ws_receive", conn_id=conn_id, payload="".join(chunks))
+                        text = "".join(chunks)
                         chunks = []
+                        logger.log("ws_receive", conn_id=conn_id, payload=text)
+                        if on_message is not None:
+                            on_message(text)
                 elif isinstance(event, CloseConnection):
                     logger.log("ws_closed_by_peer", conn_id=conn_id, code=event.code, reason=event.reason)
                     reply = event.response()

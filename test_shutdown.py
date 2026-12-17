@@ -1,6 +1,6 @@
 # Tests for the state machine's shutdown: which cancels it decides after
 # shutdown_requested, and when it reports shutdown_complete (which is when the
-# reader puts HANDOVER_DONE on the queue). Messages have the exact shapes the
+# reader puts HandoverDone on the queue). Messages have the exact shapes the
 # testnet exchange sent.
 #
 # Usage: python3 test_shutdown.py

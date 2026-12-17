@@ -8,12 +8,19 @@ import state_machine
 
 POLL_INTERVAL = 0.01  # seconds to wait when there is no new data yet
 
-# Put on the queue once the state machine reports its shutdown complete: every
-# order final, or out of cancel attempts (see StateMachine.shutdown_complete).
-# The queue is first-in first-out, so when the network thread takes this off,
-# it has already taken every action decided before. It isn't an action:
-# whoever drains the queue must recognise it and stop there.
-HANDOVER_DONE = object()
+class HandoverDone:
+    """Put on the queue once the state machine reports its shutdown complete:
+    every order final, or out of cancel attempts (StateMachine.shutdown_complete).
+    The queue is first-in first-out, so when the network thread takes this
+    off, it has already taken every action decided before. It isn't an
+    action: whoever drains the queue must recognise it and stop there.
+
+    all_final tells the network thread whether any order may still be open,
+    which decides whether the dead man's switch may be cleared.
+    """
+
+    def __init__(self, all_final):
+        self.all_final = all_final
 
 
 def follow_log(path, follow=True, q: Optional[Queue] = None):
@@ -65,7 +72,7 @@ def follow_log(path, follow=True, q: Optional[Queue] = None):
                 else:
                     print(event["ts"], decision)  # replay: no network thread
             if q is not None and not handover_sent and sm.shutdown_complete():
-                q.put(HANDOVER_DONE)
+                q.put(HandoverDone(all_final=sm.all_orders_final()))
                 handover_sent = True
             if event["event"] == "session_end":
                 return

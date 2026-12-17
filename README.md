@@ -10,9 +10,9 @@ replayed offline, and replay reaches exactly the decisions the live run made.
 
 **Status:** orders are signed and sent on **testnet** when an API wallet key
 is configured, and otherwise logged as a dry run. Order states follow the
-exchange's replies, and shutdown cancels whatever is still open. Next: the
-exchange-side dead man's switch (`scheduleCancel`), for when the process dies
-without a shutdown. Until it exists, sending on mainnet is refused.
+exchange's replies, and shutdown cancels whatever is still open. The
+exchange-side dead man's switch is used when the account qualifies for it
+(see below). Sending on mainnet needs `HL_ALLOW_MAINNET=1`.
 
 ## Setup
 
@@ -32,7 +32,7 @@ Settings come from the environment, or from a `.env` file in this folder
 | `HL_ACCOUNT_ADDRESS` | your main account: the one whose orders and fills are followed |
 | `HL_API_PRIVATE_KEY` | the API wallet's key; empty means a dry run |
 | `HL_DRY_RUN` | `1` forces a dry run |
-| `HL_ALLOW_MAINNET` | `1` is required to send on mainnet (refused until the dead man's switch exists) |
+| `HL_ALLOW_MAINNET` | `1` is required to send on mainnet, and means you accept the risk described under "Dead man's switch" |
 
 Bad or unsafe settings stop the program before a session log is created.
 
@@ -63,6 +63,7 @@ matters (run after any change to `orders.py`):
 .venv/bin/python test_hl_sign.py
 .venv/bin/python test_orders.py
 .venv/bin/python test_shutdown.py
+.venv/bin/python test_dead_mans_switch.py
 ```
 
 **Check** that a replay reaches the same actions the live run logged. Run it
@@ -124,6 +125,17 @@ network thread (main.py)                       reader thread (log_reader.py)
   connection, cancels are logged as not sent and the attempts run out at
   once. The handover gives up after 15 s; what's left then is for the
   exchange's dead man's switch.
+- **Dead man's switch** (`dead_mans_switch.py`): the network thread sets
+  Hyperliquid's `scheduleCancel` to now + 60 s when the session starts and
+  renews it every 20 s. If the process dies without a shutdown, the exchange
+  cancels all open orders within 60 s. A shutdown that left every order
+  final clears it; otherwise it stays armed. A refused or unanswered set ends
+  the session. **But** the exchange only offers it to accounts that have
+  traded $1M: below that it's logged as `dead_mans_switch_unavailable` and
+  the session carries on without it. A hard kill (kill -9, power loss, a
+  second Ctrl+C during shutdown) can then leave resting orders open, to be
+  cancelled by hand. Every session tries again, so it's used as soon as the
+  account qualifies. It cancels orders; it never closes positions.
 - **Client order ids** are `0x` + 32 hex digits. The top 64 bits are the `ts`
   of the session's first event and the bottom 64 bits are a counter, so ids
   are unique across sessions and identical in replay.
@@ -152,6 +164,8 @@ network thread (main.py)                       reader thread (log_reader.py)
 | `orders.py` | Order states, driven by logged events only. |
 | `test_orders.py` | Order-state cases: replies in either order, duplicates, rejections, failed cancels, fills, timeouts. |
 | `test_shutdown.py` | Shutdown cases: which cancels are decided and when shutdown is complete. |
+| `dead_mans_switch.py` | The exchange-side dead man's switch: set, renew, confirm, clear. |
+| `test_dead_mans_switch.py` | Switch cases with a fake clock: renewals, refusals, timeouts, clearing. |
 | `actions.py` | The `Place` and `Cancel` actions, and `to_dict`, their logged form. |
 | `offline_test.py` | Replays a log and prints the decisions. |
 | `check_replay.py` | Compares replayed actions with the logged ones. |
