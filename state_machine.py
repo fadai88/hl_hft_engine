@@ -31,9 +31,9 @@ CANCEL_AFTER_UPDATES = 10
 MAX_CANCEL_ATTEMPTS = 3
 
 # The network thread logs this before it starts closing connections. From then
-# on the state machine decides nothing new, so every action is decided before
-# the network thread's last drain. It's an ordinary log event, so replay stops
-# deciding at exactly the same point.
+# on the strategy places nothing new: the state machine only cancels what is
+# still open, and says when it's done (shutdown_complete). It's an ordinary log
+# event, so replay switches to shutdown at exactly the same point.
 SHUTDOWN_EVENT = "shutdown_requested"
 
 
@@ -58,20 +58,31 @@ class StateMachine:
         return f"0x{n:032x}"
 
     def update(self, event):
+        """Apply one logged event. Returns the actions decided on it: a list,
+        usually empty, because at shutdown one event can need several cancels."""
         kind = event["event"]
         if self.cloid_base is None:
             self.cloid_base = event["ts"] << 64
         if kind in ACTION_EVENTS:
-            return None
+            return []
 
         if kind == SHUTDOWN_EVENT:
             self.shutting_down = True
-            return None
 
         payload = json.loads(event["payload"]) if kind == "ws_receive" else None
         for cloid, old, new, why in self.orders.on_event(event, payload):
             print(event["ts"], f"Order {cloid}: {old} -> {new} ({why})")
 
+        if self.shutting_down:
+            # Track the book and connection as usual below, but only so the
+            # state stays right: the only decisions now are shutdown cancels.
+            self._track(event, kind, payload)
+            return self._shutdown_cancels(event)
+        decision = self._track(event, kind, payload)
+        return [decision] if decision is not None else []
+
+    def _track(self, event, kind, payload):
+        """Update book and connection state; returns the strategy's decision."""
         if kind == "ws_receive":
             if payload.get("channel") == "l2Book":
                 levels = payload["data"]["levels"]
@@ -80,9 +91,10 @@ class StateMachine:
                 if self.best_bid is not None and self.best_ask is not None:
                     mid_price = (self.best_bid + self.best_ask) / 2
                     print(event["ts"], f"Mid Price: {mid_price}")
-                    # Keep tracking the book, but decide nothing while shutting
-                    # down or while the WebSocket isn't open: after a reconnect,
-                    # the book would be stale until fresh messages arrive.
+                    # Keep tracking the book, but let the strategy decide nothing
+                    # while shutting down or while the WebSocket isn't open:
+                    # after a reconnect, the book would be stale until fresh
+                    # messages arrive.
                     if self.shutting_down or not self.ws_open:
                         return None
                     return self._test_strategy(event)
@@ -119,3 +131,26 @@ class StateMachine:
             self.orders.cancel_requested(order.cloid, mono_ns)
             return actions.Cancel(order.coin, order.cloid)
         return None
+
+    def _shutdown_cancels(self, event):
+        """Cancel every order the exchange may still hold. Orders whose request
+        is still in flight are left until its answer arrives (or they time out
+        into unknown), then cancelled. A failed cancel is retried on the next
+        event, up to MAX_CANCEL_ATTEMPTS in total."""
+        cancels = []
+        for order in self.orders.open_orders():
+            if (order.state in (orders.RESTING, orders.UNKNOWN)
+                    and order.cancel_attempts < MAX_CANCEL_ATTEMPTS):
+                self.orders.cancel_requested(order.cloid, event.get("mono_ns"))
+                cancels.append(actions.Cancel(order.coin, order.cloid))
+        return cancels
+
+    def shutdown_complete(self):
+        """True once shutdown has nothing left to wait for: every order is
+        final, or has used all its cancel attempts and no request is in
+        flight. What's left then is for the exchange's dead man's switch."""
+        if not self.shutting_down:
+            return False
+        return all(order.state not in orders.REQUESTED
+                   and (order.state in orders.FINAL or order.cancel_attempts >= MAX_CANCEL_ATTEMPTS)
+                   for order in self.orders.orders.values())

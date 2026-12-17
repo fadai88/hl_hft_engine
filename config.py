@@ -103,7 +103,7 @@ def load_settings(env_path=".env"):
             raise ConfigError("HL_ACCOUNT_ADDRESS (the main account) is required to send orders")
         if is_mainnet and get("HL_ALLOW_MAINNET") != "1":
             raise ConfigError("sending orders on mainnet needs HL_ALLOW_MAINNET=1 "
-                              "(not yet: order states and shutdown cancels come first)")
+                              "(not yet: the exchange-side dead man's switch comes first)")
 
     return Settings(network=network, host=NETWORKS[network], is_mainnet=is_mainnet,
                     dry_run=dry_run, dry_run_reason=dry_run_reason,

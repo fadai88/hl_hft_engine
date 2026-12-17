@@ -10,9 +10,9 @@ replayed offline, and replay reaches exactly the decisions the live run made.
 
 **Status:** orders are signed and sent on **testnet** when an API wallet key
 is configured, and otherwise logged as a dry run. Order states follow the
-exchange's replies. Next: cancelling resting orders at shutdown, and the
-exchange-side dead man's switch (`scheduleCancel`). Until both exist, sending
-on mainnet is refused.
+exchange's replies, and shutdown cancels whatever is still open. Next: the
+exchange-side dead man's switch (`scheduleCancel`), for when the process dies
+without a shutdown. Until it exists, sending on mainnet is refused.
 
 ## Setup
 
@@ -32,7 +32,7 @@ Settings come from the environment, or from a `.env` file in this folder
 | `HL_ACCOUNT_ADDRESS` | your main account: the one whose orders and fills are followed |
 | `HL_API_PRIVATE_KEY` | the API wallet's key; empty means a dry run |
 | `HL_DRY_RUN` | `1` forces a dry run |
-| `HL_ALLOW_MAINNET` | `1` is required to send on mainnet (refused for now) |
+| `HL_ALLOW_MAINNET` | `1` is required to send on mainnet (refused until the dead man's switch exists) |
 
 Bad or unsafe settings stop the program before a session log is created.
 
@@ -62,6 +62,7 @@ matters (run after any change to `orders.py`):
 ```bash
 .venv/bin/python test_hl_sign.py
 .venv/bin/python test_orders.py
+.venv/bin/python test_shutdown.py
 ```
 
 **Check** that a replay reaches the same actions the live run logged. Run it
@@ -112,10 +113,17 @@ network thread (main.py)                       reader thread (log_reader.py)
 - **If the reader thread crashes**, the network thread notices within 50 ms,
   logs `reader_dead` with the reason and ends the session: nothing would be
   deciding, or cancelling, any more.
-- **At shutdown**, the network thread logs `shutdown_requested`, then carries
-  out queued actions until the reader confirms it has caught up
-  (`reader_handover_done`). Only then does it close the connections. So every
-  action decided before shutdown is logged, and none can be decided after it.
+- **At shutdown** (normal end, error or Ctrl+C), the network thread logs
+  `shutdown_requested`. From then on the state machine places nothing and
+  cancels every order that is still open: `resting` or `unknown` ones at
+  once, ones with a request in flight once it's answered, a failed cancel up
+  to 3 times in total. The network thread keeps receiving on the WebSocket,
+  so the confirmations arrive, and carries out the cancels until the reader
+  reports the state machine done (`reader_handover_done`): every order
+  final, or out of attempts. Only then are the connections closed. Without a
+  connection, cancels are logged as not sent and the attempts run out at
+  once. The handover gives up after 15 s; what's left then is for the
+  exchange's dead man's switch.
 - **Client order ids** are `0x` + 32 hex digits. The top 64 bits are the `ts`
   of the session's first event and the bottom 64 bits are a counter, so ids
   are unique across sessions and identical in replay.
@@ -143,6 +151,7 @@ network thread (main.py)                       reader thread (log_reader.py)
 | `state_machine.py` | The strategy. For now, a test rule: one BTC buy 10% below the best bid, cancelled after 10 book updates once the exchange reports it resting. |
 | `orders.py` | Order states, driven by logged events only. |
 | `test_orders.py` | Order-state cases: replies in either order, duplicates, rejections, failed cancels, fills, timeouts. |
+| `test_shutdown.py` | Shutdown cases: which cancels are decided and when shutdown is complete. |
 | `actions.py` | The `Place` and `Cancel` actions, and `to_dict`, their logged form. |
 | `offline_test.py` | Replays a log and prints the decisions. |
 | `check_replay.py` | Compares replayed actions with the logged ones. |

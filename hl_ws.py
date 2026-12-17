@@ -111,9 +111,11 @@ def ws_receive(sock, ssl_obj, incoming, outgoing, ws, duration, *, conn_id, on_i
                 logger.log("tls_closed_by_peer", conn_id=conn_id)
                 raise ConnectionError("server closed the connection")
 
-            # Let the caller do its own work (e.g. send queued orders) between reads.
-            if on_idle is not None:
-                on_idle()
+            # Let the caller do its own work (e.g. send queued orders) between
+            # reads. A true return value means it has what it was waiting for.
+            if on_idle is not None and on_idle():
+                logger.log("ws_receive_stopped", conn_id=conn_id, by="on_idle")
+                return
             # With an on_idle callback, wake up at least every IDLE_INTERVAL
             # so it runs even when no data arrives.
             wait_until = deadline
