@@ -83,7 +83,7 @@ class DeadMansSwitch:
             self.arm()
 
     def on_message(self, text):
-        """ws_receive's on_message: pick out the replies to our own requests."""
+        """WsReader's on_message: pick out the replies to our own requests."""
         if not self.pending or '"channel":"post"' not in text:
             return  # cheap filter: most messages are book updates
         message = json.loads(text)
@@ -121,8 +121,7 @@ class DeadMansSwitch:
         return self.armed_until is not None or any(what == "set" for what, _, _ in self.pending.values())
 
     def clear(self):
-        """Send the clear. Returns a function for ws_receive's on_idle that
-        stops receiving once the exchange has answered this clear (whatever
-        happened to earlier requests)."""
+        """Send the clear. Returns a function that is true once the exchange
+        has answered this clear (whatever happened to earlier requests)."""
         post_id = self._send("clear", None)
         return lambda: post_id not in self.pending

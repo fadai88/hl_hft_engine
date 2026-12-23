@@ -64,6 +64,7 @@ matters (run after any change to `orders.py`):
 .venv/bin/python test_orders.py
 .venv/bin/python test_shutdown.py
 .venv/bin/python test_dead_mans_switch.py
+.venv/bin/python test_event_loop.py
 ```
 
 **Check** that a replay reaches the same actions the live run logged. Run it
@@ -71,6 +72,15 @@ after every live session, and over old logs after every strategy change:
 
 ```bash
 .venv/bin/python check_replay.py logs/session_<...>.jsonl [more logs...]
+```
+
+**Latency report**: how long each step took, from the logs (every log in
+`logs/` by default, grouped by host, since testnet and mainnet differ). The
+book's age compares the exchange's clock with ours, so it includes their
+offset:
+
+```bash
+.venv/bin/python latency_report.py [--each] [logs...]
 ```
 
 For each log it prints `PASS` or `FAIL`. A `FAIL` names the first difference,
@@ -111,7 +121,14 @@ network thread (main.py)                       reader thread (log_reader.py)
 - **The reader thread** follows the log and feeds each event to the state
   machine. The state machine uses only the event's contents: never the clock,
   never anything random. That's what makes replay exact.
-- **If the reader thread crashes**, the network thread notices within 50 ms,
+- **The event loop** (`event_loop.py`): the network thread waits in one
+  `epoll` on the WebSocket and on a wake-up socket pair. The reader thread
+  writes to that pair whenever it queues an action, so an action is sent as
+  soon as it's decided, not at the next poll. The loop also wakes every
+  0.5 s for the dead man's switch's timers. A second connection is one more
+  `add_reader`.
+- **If the reader thread crashes**, it wakes the event loop as it ends; the
+  network thread notices at once,
   logs `reader_dead` with the reason and ends the session: nothing would be
   deciding, or cancelling, any more.
 - **At shutdown** (normal end, error or Ctrl+C), the network thread logs
@@ -149,7 +166,7 @@ network thread (main.py)                       reader thread (log_reader.py)
 
 | File | What it does |
 |---|---|
-| `main.py` | Live session: opens the connections, runs the receive loop, carries out actions, runs the shutdown handover and closes every layer politely. |
+| `main.py` | Live session: opens the connections, runs the event loop, carries out actions, runs the shutdown handover and closes every layer politely. |
 | `config.py` | Loads settings from the environment and `.env`; refuses unsafe ones. |
 | `hl_exchange.py` | `OrderSender`: nonce, post id, signing and sending of each action, or the reason it isn't sent. |
 | `hl_sign.py` | Builds exchange actions (order, cancel by cloid, schedule cancel) and signs them (msgpack, keccak, EIP-712). |
@@ -157,7 +174,9 @@ network thread (main.py)                       reader thread (log_reader.py)
 | `hl_tcp.py` | TCP connect and close, with DNS resolution logged. |
 | `hl_tls.py` | TLS over `MemoryBIO`: handshake, flushing outgoing bytes, close_notify. |
 | `hl_http.py` | One HTTP/1.1 request and response with `h11`. |
-| `hl_ws.py` | WebSocket handshake, send, receive loop (pings, server close, idle callback), polite close. |
+| `hl_ws.py` | WebSocket handshake, send, `WsReader` (non-blocking receive for the event loop: pings, server close), polite close. |
+| `event_loop.py` | The `epoll` event loop, the wake-up socket pair and the queue that uses it. |
+| `test_event_loop.py` | Event loop cases: wake-ups from another thread, timeouts, stop reasons, removed readers. |
 | `logger.py` | Writes the session log: one JSON object per line, flushed immediately. |
 | `log_reader.py` | Follows a log file (live) or reads a finished one (replay) and feeds it to the state machine. |
 | `state_machine.py` | The strategy. For now, a test rule: one BTC buy 10% below the best bid, cancelled after 10 book updates once the exchange reports it resting. |
@@ -169,6 +188,7 @@ network thread (main.py)                       reader thread (log_reader.py)
 | `actions.py` | The `Place` and `Cancel` actions, and `to_dict`, their logged form. |
 | `offline_test.py` | Replays a log and prints the decisions. |
 | `check_replay.py` | Compares replayed actions with the logged ones. |
+| `latency_report.py` | Reads session logs and reports how long each step took: connects, book updates, decisions, signing, the exchange's replies. |
 
 ## Secrets
 

@@ -3,7 +3,7 @@
 #
 # Everything here runs on the network thread, at send time. Nothing in it
 # feeds back into decisions except through the log (order_sent, and the
-# exchange's replies, which ws_receive logs like any other message), so
+# exchange's replies, which the WebSocket reader logs as ws_receive like any other message), so
 # replay stays exact even though nonces come from the clock.
 import json
 import time

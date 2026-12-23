@@ -5,10 +5,6 @@ from wsproto.events import Request, AcceptConnection, RejectConnection, CloseCon
 from wsproto.utilities import RemoteProtocolError
 import hl_tcp, hl_tls, logger
 
-# How long ws_receive may wait for data before calling on_idle again. It bounds
-# how long a queued order can wait to be sent while the market is quiet.
-IDLE_INTERVAL = 0.05  # seconds
-
 # How long the WebSocket upgrade may take, from sending the request to the
 # server's answer. Without a limit, a silent server would block recv() forever.
 HANDSHAKE_TIMEOUT = 10  # seconds
@@ -80,70 +76,89 @@ def _log_other_event(event, conn_id, during):
     logger.log("ws_unhandled_event", conn_id=conn_id, during=during,
                ws_event=type(event).__name__, detail=repr(event))
 
-def ws_receive(sock, ssl_obj, incoming, outgoing, ws, duration, *, conn_id, on_idle=None, on_message=None):
-    """Receive and log messages until `duration` passes or the server closes.
+class WsReader:
+    """Receives on one open WebSocket inside an EventLoop.
 
-    on_idle() runs between reads, at least every IDLE_INTERVAL; a true return
-    value stops receiving. on_message(text) runs for each complete text
-    message, after it's logged: for the network thread's own bookkeeping
-    (the state machine reads messages from the log, never from here).
+    Register on_readable for the socket. Every complete text message is
+    logged as ws_receive, then passed to on_message(text), for the network
+    thread's own bookkeeping (the state machine reads messages from the log,
+    never from here). Pings are answered, and a close from the server is
+    replied to and stops the loop.
+
+    The socket is switched to non-blocking: the loop only calls on_readable
+    when the kernel has data, and sends still wait (flush_outgoing sets its
+    own timeout and restores this mode afterwards).
     """
-    chunks = []
-    deadline = time.monotonic() + duration
-    try:
-        while True:
-            # Process what is already buffered (MemoryBIO, OpenSSL, wsproto)
-            # before blocking: the kernel socket knows nothing about those bytes.
-            tls_open = _feed_ws(ssl_obj, ws)
-            for event in ws.events():
+
+    def __init__(self, sock, ssl_obj, incoming, outgoing, ws, *, conn_id, on_message=None):
+        self.sock, self.ssl_obj, self.incoming, self.outgoing, self.ws = sock, ssl_obj, incoming, outgoing, ws
+        self.conn_id = conn_id
+        self.on_message = on_message
+        self.chunks = []      # parts of a text message still arriving
+        self.broken = False   # set once receiving failed or the server closed
+        sock.setblocking(False)
+
+    def on_readable(self):
+        """EventLoop callback. Returns "ws_closed_by_peer" after a close from
+        the server, else None; raises if the connection broke."""
+        try:
+            data = self.sock.recv(65536)
+        except BlockingIOError:
+            data = None  # woken without data: nothing new from the kernel
+        except OSError:
+            self.broken = True
+            raise
+        if data is not None:
+            if not data:
+                self.broken = True
+                logger.log("tcp_closed_by_peer", conn_id=self.conn_id)
+                raise ConnectionError("Connection closed by server")
+            self.incoming.write(data)
+        return self.process_buffered()
+
+    def process_buffered(self):
+        """Handle everything already buffered (MemoryBIO, OpenSSL, wsproto),
+        without touching the socket. Call it once before the first wait too:
+        bytes that arrived with the handshake's 101 may be buffered, and the
+        kernel, so epoll, knows nothing about those."""
+        conn_id = self.conn_id
+        try:
+            tls_open = _feed_ws(self.ssl_obj, self.ws)
+            for event in self.ws.events():
                 if isinstance(event, Ping):
                     logger.log("ws_ping_received", conn_id=conn_id, payload=bytes(event.payload).hex())
                     pong = event.response()
                     logger.log("ws_pong", conn_id=conn_id, payload=bytes(pong.payload).hex())
-                    ws_send_event(sock, ssl_obj, outgoing, ws, event=pong)
+                    ws_send_event(self.sock, self.ssl_obj, self.outgoing, self.ws, event=pong)
                 elif isinstance(event, TextMessage):
-                    chunks.append(event.data)
+                    self.chunks.append(event.data)
                     if event.message_finished:
-                        text = "".join(chunks)
-                        chunks = []
+                        text = "".join(self.chunks)
+                        self.chunks = []
                         logger.log("ws_receive", conn_id=conn_id, payload=text)
-                        if on_message is not None:
-                            on_message(text)
+                        if self.on_message is not None:
+                            self.on_message(text)
                 elif isinstance(event, CloseConnection):
+                    self.broken = True
                     logger.log("ws_closed_by_peer", conn_id=conn_id, code=event.code, reason=event.reason)
                     reply = event.response()
                     logger.log("ws_close_reply", conn_id=conn_id, code=reply.code, reason=reply.reason)
-                    ws_send_event(sock, ssl_obj, outgoing, ws, event=reply)
-                    return
+                    ws_send_event(self.sock, self.ssl_obj, self.outgoing, self.ws, event=reply)
+                    return "ws_closed_by_peer"
                 else:
                     _log_other_event(event, conn_id, during="receive")
-            if not tls_open:
-                logger.log("tls_closed_by_peer", conn_id=conn_id)
-                raise ConnectionError("server closed the connection")
-
-            # Let the caller do its own work (e.g. send queued orders) between
-            # reads. A true return value means it has what it was waiting for.
-            if on_idle is not None and on_idle():
-                logger.log("ws_receive_stopped", conn_id=conn_id, by="on_idle")
-                return
-            # With an on_idle callback, wake up at least every IDLE_INTERVAL
-            # so it runs even when no data arrives.
-            wait_until = deadline
-            if on_idle is not None:
-                wait_until = min(deadline, time.monotonic() + IDLE_INTERVAL)
-            data = hl_tcp.recv_until(sock, wait_until)
-            if data is None:
-                if time.monotonic() < deadline:
-                    continue  # only the short wait ran out: go round again
-                logger.log("ws_receive_timeout", conn_id=conn_id, duration=duration)
-                return
-            if not data:
-                logger.log("tcp_closed_by_peer", conn_id=conn_id)
-                raise ConnectionError("Connection closed by server")
-            incoming.write(data)
-    except (ssl.SSLError, RemoteProtocolError) as e:
-        logger.log("protocol_error", conn_id=conn_id, error=str(e))
-        raise
+        except (ssl.SSLError, RemoteProtocolError) as e:
+            self.broken = True
+            logger.log("protocol_error", conn_id=conn_id, error=str(e))
+            raise
+        except OSError:
+            self.broken = True  # a pong or close reply couldn't be sent
+            raise
+        if not tls_open:
+            self.broken = True
+            logger.log("tls_closed_by_peer", conn_id=conn_id)
+            raise ConnectionError("server closed the connection")
+        return None
 
 
 def ws_close(sock, ssl_obj, incoming, outgoing, ws, code=1000, reason="client closing", timeout=5, *, conn_id):
