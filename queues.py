@@ -62,12 +62,17 @@ class EventQueue:
             self._changed.notify_all()
 
     def wait(self, seen, timeout):
-        """Block until more than `seen` events are appended, or `timeout`.
-        Returns the new count. Counting, not just being notified, so an
-        append between a reader's last read and its wait isn't missed."""
+        """Block until more than `seen` events are appended, the writer
+        closes, or `timeout`. Counting, not just being notified, so an append
+        between a reader's last read and its wait isn't missed.
+
+        Returns True when the reader can stop: the writer has closed and
+        nothing was appended after `seen`. Both are read under the same lock,
+        so events appended just before close() are never skipped: the reader
+        reads them first, then asks again."""
         with self._changed:
             self._changed.wait_for(lambda: self._appended != seen or self._file.closed, timeout)
-            return self._appended
+            return self._file.closed and self._appended == seen
 
     @property
     def closed(self):
@@ -110,9 +115,8 @@ def read_events(path, follow=False, source=None):
                         print(f"replay: ignoring incomplete last line: {pending!r}", file=sys.stderr)
                     return
                 if source is not None:
-                    if source.closed and not pending:
+                    if source.wait(seen, WAIT_LIMIT) and not pending:
                         return  # the writer is done and everything is read
-                    source.wait(seen, WAIT_LIMIT)
                 else:
                     time.sleep(POLL_INTERVAL)
                 continue

@@ -22,7 +22,7 @@ class HttpProtocol:
         self.conn = None  # set by TlsConnection
         self.h11 = h11.Connection(our_role=h11.CLIENT)
         self.status_code = None
-        self.body_received = b""
+        self.body_received = bytearray()
         self.response = None
         self.timer = None
 
@@ -34,14 +34,16 @@ class HttpProtocol:
         request = h11.Request(method="POST", target=self.path,
                               headers=[("Host", self.host),
                                        ("Content-Type", "application/json"),
-                                       ("Content-Length", str(len(self.body)))])
+                                       ("Content-Length", str(len(self.body))),
+                                       # We close after the response anyway; tell the server.
+                                       ("Connection", "close")])
         payload = b"".join(chunk for chunk in (self.h11.send(request),
                                                self.h11.send(h11.Data(data=self.body)),
                                                self.h11.send(h11.EndOfMessage())) if chunk)
         logger.log("http_request", conn_id=self.conn_id, method=request.method.decode(),
                    target=request.target.decode(),
                    headers=[(name.decode(), value.decode()) for name, value in request.headers],
-                   body=self.body.decode())
+                   body=self.body.decode("utf-8", errors="replace"))
         self.timer = self.conn.loop.call_later(RESPONSE_TIMEOUT, self._timeout)
         return self.conn.send(payload)
 
@@ -62,18 +64,21 @@ class HttpProtocol:
                 if event is h11.NEED_DATA:
                     return None
                 if isinstance(event, h11.Response):
-                    headers = [(name.decode(), value.decode()) for name, value in event.headers]
+                    headers = [(name.decode("latin-1"), value.decode("latin-1")) for name, value in event.headers]
                     logger.log("http_response_headers", conn_id=self.conn_id,
                                status_code=event.status_code, headers=headers)
                     self.status_code = event.status_code
                 elif isinstance(event, h11.Data):
                     self.body_received += event.data
                 elif isinstance(event, h11.EndOfMessage):
-                    logger.log("http_response_body", conn_id=self.conn_id, body=self.body_received.decode())
+                    # errors="replace": a proxy's error page in another encoding
+                    # must still be logged, not crash the logging.
+                    logger.log("http_response_body", conn_id=self.conn_id,
+                               body=self.body_received.decode("utf-8", errors="replace"))
                     if self.timer is not None:
                         self.timer.cancel()
                         self.timer = None
-                    self.response = (self.status_code, self.body_received)
+                    self.response = (self.status_code, bytes(self.body_received))
                     # One request per connection: close it now, or a server
                     # closing the idle connection later would look like a
                     # failure in the middle of the session.

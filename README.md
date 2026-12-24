@@ -39,8 +39,10 @@ Bad or unsafe settings stop the program before a session log is created.
 ## Running
 
 **Live session** (connects to the configured network, subscribes to the BTC
-order book and, if an account is set, to its order updates and fills, for 30
-seconds; sends orders only with an API wallet key):
+order book and, if an account is set, reads its positions and open orders and
+subscribes to its order updates and fills, for 30 seconds; sends orders only
+with an API wallet key; places nothing if the account already has open
+orders):
 
 ```bash
 .venv/bin/python main.py
@@ -119,6 +121,16 @@ network thread (main.py)                        reader thread (log_reader.py)
   The same news can arrive twice and in either order: repeats change
   nothing, and nothing leaves a final state. The strategy decides from these
   states, never from what it merely asked for.
+- **Fills** are counted from `userFills`, each once by its trade id. A total
+  the exchange reports (a "filled" reply or update) is kept apart and never
+  added to them: the filled size is whichever is further along. A fill that
+  arrives before its order's id is known waits until the reply or update
+  that gives the id.
+- **At startup**, with an account set, the session asks `/info` for its
+  positions (`clearinghouseState`) and open orders (`openOrders`), alongside
+  `meta`, and logs them as one `account_snapshot` event. The state machine
+  starts from that, and so does replay. Open orders it didn't place block
+  trading: cancel them by hand first.
 - **Two queues** (`queues.py`) are all that crosses between the network
   thread and the state machine. `EventQueue` is the session log: the
   network thread appends every event, and `read_events` reads them back,
@@ -142,6 +154,12 @@ network thread (main.py)                        reader thread (log_reader.py)
     connection sits a protocol, `hl_ws.WsProtocol` or `hl_http.HttpProtocol`.
   - **The action queue**: each `ActionQueue.put` writes to the wake-up
     pair, so an action is sent as soon as it's decided.
+  - **Keep-alive**: Hyperliquid closes a WebSocket after 60 s without
+    traffic, so the session sends its `{"method":"ping"}` every 10 s (it
+    answers `{"channel":"pong"}`). Nothing at all received for 15 s means
+    the connection is dead, even if TCP hasn't noticed, and ends the
+    session (`ws_silent`). When the WebSocket closes, the state machine
+    forgets the book, so nothing can act on stale prices.
   - **A timer event** is logged every second, so the state machine sees time
     pass even when nothing arrives: an order with no reply becomes `unknown`
     on time in a quiet market. Being logged, it replays like anything else.
@@ -182,7 +200,7 @@ network thread (main.py)                        reader thread (log_reader.py)
   version (`log_format`).
 - **Every log event** has `ts`, the wall clock in nanoseconds (comparable with
   exchange timestamps), and `mono_ns`, the monotonic clock (for durations and
-  latency). Connection events also carry a `conn_id` (`http_1`, `ws_1`).
+  latency). Connection events also carry a `conn_id` (`http_1`, `http_2`, ... one per `/info` request; `ws_1`).
 - **Kernel receive timestamps**: every connection turns on `SO_TIMESTAMPNS`
   and reads with `recvmsg`, which also returns when the kernel received the
   data. Every event a received packet caused (a message, a reply, the pong

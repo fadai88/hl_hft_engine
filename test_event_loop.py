@@ -117,6 +117,16 @@ threading.Thread(target=lambda: loop.call_soon_threadsafe(
 check("call_soon_threadsafe: runs on the loop thread",
       loop.run(1) == "ran" and ran_on == [threading.current_thread().name], ran_on)
 
+# 7b. Two callbacks from other threads, and the first stops the loop: the
+#     second must still run on the next run(), not wait for some unrelated
+#     wake-up (the wake-up byte for both was drained before the first ran).
+ran = []
+loop.call_soon_threadsafe(lambda: ran.append(1) or "first stops")
+loop.call_soon_threadsafe(lambda: ran.append(2) or None)
+check("thread callbacks: first stops the loop", loop.run(1) == "first stops" and ran == [1], ran)
+reason, took = elapsed(lambda: loop.run(1, after_events=lambda: "done" if 2 in ran else None))
+check("thread callbacks: second runs at once afterwards", ran == [1, 2] and took < 0.1, (ran, took))
+
 # 8. A readable socket calls its callback; a removed one never again.
 a, b = socket.socketpair()
 loop.add_reader(a, lambda: a.recv(10).decode())
@@ -326,6 +336,61 @@ check("ws dropped: broken and out of the loop",
 ws.close()
 check("ws dropped: close tidies up", conn.state == hl_conn.CLOSED and logged("ws_drop")[-1] == "tcp_closed",
       logged("ws_drop"))
+
+# 14b. Keep-alive: pings go out on schedule; a server that answers keeps
+#      the connection alive, one that goes silent gets it declared dead.
+hl_ws.KEEPALIVE_CHECK, saved_check = 0.05, hl_ws.KEEPALIVE_CHECK
+
+def script_pong(tls, ws, result):
+    tls.sendall(ws.send(AcceptConnection()))
+    result["pings"] = 0
+    tls.settimeout(2)
+    try:
+        while True:
+            events = receive_events(tls, ws, TextMessage)
+            if not events:
+                return
+            for ev in events:
+                if isinstance(ev, TextMessage) and ev.data == '{"method": "ping"}':
+                    result["pings"] += 1
+                    if result.get("answer", True):
+                        tls.sendall(ws.send(TextMessage(data='{"channel":"pong"}')))
+    except (socket.timeout, ssl.SSLError, OSError):
+        pass
+
+port, thread, result = serve(lambda conn, res: server_ws(conn, res, script_pong))
+ws = hl_ws.WsProtocol("localhost", "/ws")
+conn = client(port, ws, "ws_alive")
+run_until(ws.is_open)
+ws.keep_alive('{"method": "ping"}', 0.2, 0.5)
+check("keep-alive: answered pings keep it open", loop.run(1.2) == "timeout" and ws.is_open(), logged("ws_alive"))
+check("keep-alive: a ping about every 0.2 s", 4 <= logged("ws_alive").count("ws_send") <= 7,
+      logged("ws_alive").count("ws_send"))
+ws.close()
+run_until(lambda: conn.state == hl_conn.CLOSED)
+thread.join(3)
+
+def script_mute(tls, ws, result):
+    result["answer"] = False
+    script_pong(tls, ws, result)
+
+port, thread, result = serve(lambda conn, res: server_ws(conn, res, script_mute))
+ws = hl_ws.WsProtocol("localhost", "/ws")
+conn = client(port, ws, "ws_mute")
+run_until(ws.is_open)
+ws.keep_alive('{"method": "ping"}', 0.2, 0.5)
+start = time.monotonic()
+try:
+    loop.run(3)
+    check("silence: declared dead", False)
+except TimeoutError:
+    took = time.monotonic() - start
+    check("silence: declared dead after about 0.5 s", 0.45 <= took < 0.8 and "ws_silent" in logged("ws_mute"),
+          (took, logged("ws_mute")))
+check("silence: broken and out of the loop", conn.state == hl_conn.BROKEN and not loop.has_reader(conn.sock))
+ws.close()
+thread.join(3)
+hl_ws.KEEPALIVE_CHECK = saved_check
 
 # 15. HTTP: one request, the response, and the connection closes itself.
 def server_http(conn, result):

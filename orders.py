@@ -51,11 +51,21 @@ class Order:
     state: str = PLACE_REQUESTED
     requested_mono_ns: Optional[int] = None  # when the pending request was decided
     oid: Optional[int] = None                # the exchange's id, once it tells us
-    filled_size: Decimal = Decimal(0)
+    # Two sources say how much has filled, and they must never be added up:
+    # fills_size is the sum of this order's userFills, each counted once by
+    # its tid (the ledger, which inventory will be built on); reported_filled
+    # is a cumulative total the exchange reported (a post reply's totalSz, or
+    # an orderUpdates "filled"). filled_size is whichever is further along.
+    fills_size: Decimal = Decimal(0)
+    reported_filled: Decimal = Decimal(0)
     cancel_attempts: int = 0
     state_before_cancel: Optional[str] = None
     last_error: Optional[str] = None
     fill_ids: set = field(default_factory=set)  # tids already counted
+
+    @property
+    def filled_size(self):
+        return max(self.fills_size, self.reported_filled)
 
 
 class OrderTracker:
@@ -63,6 +73,10 @@ class OrderTracker:
         self.orders = {}    # cloid -> Order
         self.by_oid = {}    # oid -> Order, once the exchange has given one
         self.post_ids = {}  # post id -> (cloid, "Place" | "Cancel"), from order_sent
+        # userFills for an oid no order has yet: a fill can arrive before the
+        # reply or update that tells us our order's oid. Applied once it does;
+        # fills of orders that aren't ours (placed by hand, say) stay here.
+        self.unmatched_fills = {}  # oid -> [fill, ...]
 
     # --- our own requests (called by the strategy when it decides) ---
 
@@ -127,10 +141,12 @@ class OrderTracker:
         order.requested_mono_ns = None
         changes.append((order.cloid, old, order.state, f"cancel failed: {why}"))
 
-    def _set_oid(self, order, oid):
+    def _set_oid(self, order, oid, changes):
         if oid is not None and order.oid is None:
             order.oid = oid
             self.by_oid[oid] = order
+            for fill in self.unmatched_fills.pop(oid, []):
+                self._apply_fill(order, fill, changes)
 
     def _not_sent(self, event, changes):
         order = self.orders.get(event.get("cloid"))
@@ -164,11 +180,11 @@ class OrderTracker:
         status = statuses[0] if statuses else None
         if inner.get("type") == "order" and isinstance(status, dict):
             if "resting" in status:
-                self._set_oid(order, status["resting"].get("oid"))
+                self._set_oid(order, status["resting"].get("oid"), changes)
                 self._move(order, RESTING, "post reply: resting", changes)
             elif "filled" in status:
-                self._set_oid(order, status["filled"].get("oid"))
-                order.filled_size = max(order.filled_size, Decimal(status["filled"]["totalSz"]))
+                self._set_oid(order, status["filled"].get("oid"), changes)
+                order.reported_filled = max(order.reported_filled, Decimal(status["filled"]["totalSz"]))
                 self._move(order, FILLED, "post reply: filled", changes)
             elif "error" in status:
                 order.last_error = status["error"]
@@ -185,12 +201,13 @@ class OrderTracker:
             order = self.orders.get(info.get("cloid"))
             if order is None:
                 continue  # not one of this session's orders
-            self._set_oid(order, info.get("oid"))
+            self._set_oid(order, info.get("oid"), changes)
             status = update.get("status", "")
             why = f"orderUpdates: {status}"
             if status == "open":
                 self._move(order, RESTING, why, changes)
             elif status == "filled":
+                order.reported_filled = order.size  # "filled" means all of it
                 self._move(order, FILLED, why, changes)
             elif "cancel" in status.lower():
                 # canceled, and the exchange's own cancels: scheduledCancel
@@ -205,13 +222,28 @@ class OrderTracker:
         if data.get("isSnapshot"):
             return  # fills from before this session: none can be ours
         for fill in data.get("fills", []):
-            order = self.by_oid.get(fill.get("oid"))
-            if order is None or fill.get("tid") in order.fill_ids:
-                continue  # not ours, or a fill already counted
-            order.fill_ids.add(fill.get("tid"))
-            order.filled_size += Decimal(fill["sz"])
-            if order.filled_size >= order.size:
-                self._move(order, FILLED, "userFills: fully filled", changes)
+            oid = fill.get("oid")
+            order = self.by_oid.get(oid)
+            if order is None:
+                # Fills may carry the cloid: then we know the order already.
+                order = self.orders.get(fill.get("cloid"))
+                if order is not None:
+                    self._set_oid(order, oid, changes)
+            if order is None:
+                # Not ours, or ours before we've learnt its oid: keep it.
+                pending = self.unmatched_fills.setdefault(oid, [])
+                if all(f.get("tid") != fill.get("tid") for f in pending):
+                    pending.append(fill)
+                continue
+            self._apply_fill(order, fill, changes)
+
+    def _apply_fill(self, order, fill, changes):
+        if fill.get("tid") in order.fill_ids:
+            return  # already counted
+        order.fill_ids.add(fill.get("tid"))
+        order.fills_size += Decimal(fill["sz"])
+        if order.fills_size >= order.size:
+            self._move(order, FILLED, "userFills: fully filled", changes)
 
     def _timeouts(self, mono_ns, changes):
         if mono_ns is None:

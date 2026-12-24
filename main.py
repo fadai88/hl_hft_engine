@@ -21,8 +21,8 @@ PORT = 443
 
 # Every connection gets an id that appears in all of its events, so the log
 # shows which connection opened, failed or closed.
-HTTP_ID = "http_1"
 WS_ID = "ws_1"
+# One HTTP connection per /info request (http_1, http_2, ...), all at once.
 
 # How long a session trades before shutting down by itself.
 SESSION_DURATION = 30  # seconds
@@ -31,6 +31,14 @@ SESSION_DURATION = 30  # seconds
 # when no message arrives (order reply timeouts, say). Being logged, it
 # replays exactly like any other event.
 TIMER_INTERVAL = 1.0  # seconds
+
+# Hyperliquid's keep-alive: the server closes a WebSocket it hasn't sent
+# anything on for 60 s, and answers this with {"channel":"pong"}. Sent every
+# PING_INTERVAL; nothing at all received for SILENCE_TIMEOUT means the
+# connection is dead even if TCP hasn't noticed, and ends the session.
+PING_MESSAGE = '{"method": "ping"}'
+PING_INTERVAL = 10    # seconds
+SILENCE_TIMEOUT = 15  # seconds: a ping and its pong, with room to spare
 
 # How long opening both connections may take altogether. Each step has its
 # own, shorter timeout (connect 5 s, TLS 10 s, upgrade 10 s, response 10 s);
@@ -274,6 +282,21 @@ def close_connections(loop, protocols):
             conn.abort()
 
 
+def account_snapshot(clearinghouse_state, open_orders):
+    """The account's perp positions and open orders, from the /info answers,
+    in the form the account_snapshot event logs. Numbers stay strings, as
+    the exchange sent them, for the state machine to read as Decimal."""
+    positions = []
+    for entry in clearinghouse_state.get("assetPositions", []):
+        position = entry.get("position", {})
+        positions.append({"coin": position.get("coin"), "size": position.get("szi"),
+                          "entry_px": position.get("entryPx")})
+    orders = [{"coin": o.get("coin"), "oid": o.get("oid"), "cloid": o.get("cloid"),
+               "is_buy": o.get("side") == "B", "price": o.get("limitPx"), "size": o.get("sz")}
+              for o in open_orders]
+    return {"positions": positions, "open_orders": orders}
+
+
 def session_log_path():
     """One fresh file per run, so a single session can be replayed on its own.
     Milliseconds in the name, so two runs started in the same second don't
@@ -307,31 +330,47 @@ def main():
     reader = Reader(log_path, loop.wakeup, source=events)
     reader.start()
 
-    # Both connections open at the same time, each a state machine on the loop.
-    http = hl_http.HttpProtocol(host, "/info", b'{"type": "meta"}')
+    # The /info requests the session needs before it trades: the perp
+    # universe, and with an account, its positions and open orders.
+    info_requests = {"meta": {"type": "meta"}}
+    if settings.account_address is not None:
+        info_requests["positions"] = {"type": "clearinghouseState", "user": settings.account_address}
+        info_requests["open_orders"] = {"type": "openOrders", "user": settings.account_address}
+    https = {name: hl_http.HttpProtocol(host, "/info", json.dumps(body).encode())
+             for name, body in info_requests.items()}
     ws = hl_ws.WsProtocol(host, "/ws", on_message=switch.on_message)
     protocols = []
 
     try:
-        for protocol, conn_id in ((http, HTTP_ID), (ws, WS_ID)):
+        # Every connection opens at the same time, each a state machine on the loop.
+        conn_ids = [f"http_{i}" for i in range(1, len(https) + 1)] + [WS_ID]
+        for protocol, conn_id in zip(list(https.values()) + [ws], conn_ids):
             hl_conn.TlsConnection(loop, host, PORT, protocol, conn_id=conn_id).start()
             protocols.append(protocol)
 
         def ready():
             drain_actions(reader, sender, switch)
-            return "ready" if http.response is not None and ws.is_open() else None
+            done = all(http.response is not None for http in https.values()) and ws.is_open()
+            return "ready" if done else None
         reason = loop.run(SETUP_TIMEOUT, after_events=ready)
         if reason != "ready":
             logger.log("setup_failed", reason=reason, timeout=SETUP_TIMEOUT)
             raise TimeoutError(f"connections not ready within {SETUP_TIMEOUT} s: {reason}")
 
-        status_code, response_body_bytes = http.response
-        if status_code != 200:
-            raise hl_http.HTTPStatusError(f"HTTP request failed with status code {status_code}")
-        meta = json.loads(response_body_bytes.decode("utf-8"))
+        responses = {}
+        for name, http in https.items():
+            status_code, body = http.response
+            if status_code != 200:
+                raise hl_http.HTTPStatusError(f"/info {name} failed with status code {status_code}")
+            responses[name] = json.loads(body.decode("utf-8"))
         # A perp's asset number is its position in the universe. (szDecimals,
         # also in there, will set price and size precision for other coins.)
-        sender.asset_index = {coin["name"]: i for i, coin in enumerate(meta["universe"])}
+        sender.asset_index = {coin["name"]: i for i, coin in enumerate(responses["meta"]["universe"])}
+        if settings.account_address is not None:
+            # What the account holds before this session does anything, as an
+            # event: the state machine starts from it, and so does replay.
+            logger.log("account_snapshot", **account_snapshot(responses["positions"],
+                                                              responses["open_orders"]))
         sender.attach(ws)
 
         subscriptions = [{"type": "l2Book", "coin": "BTC", "fast": True}]
@@ -342,6 +381,7 @@ def main():
                               {"type": "userFills", "user": settings.account_address}]
         for subscription in subscriptions:
             ws.send_text(json.dumps({"method": "subscribe", "subscription": subscription}))
+        ws.keep_alive(PING_MESSAGE, PING_INTERVAL, SILENCE_TIMEOUT)
         # Sent before any order. Its reply arrives in the loop below (about
         # 1 s later, so the first order may already be out): tick() ends the
         # session if it's refused or unanswered, except for the exchange's
@@ -369,7 +409,7 @@ def main():
 
         # WebSocket first, as before, so the log reads the same way; both
         # close at once on the loop.
-        close_connections(loop, [p for p in (ws, http) if p in protocols])
+        close_connections(loop, [p for p in [ws, *https.values()] if p in protocols])
 
         logger.close_log()  # writes session_end, which tells the reader to stop
         reader.join()

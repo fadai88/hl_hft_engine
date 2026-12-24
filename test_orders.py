@@ -136,6 +136,22 @@ run("two partial fills complete it", [PLACE, sent(1, "Place"), resting(1), fills
 run("a repeated fill is counted once", [PLACE, sent(1, "Place"), resting(1), fills("0.0004"), fills("0.0004")],
     R.RESTING, "0.0004")
 run("snapshot fills are ignored", [PLACE, sent(1, "Place"), resting(1), fills("0.001", snapshot=True)], R.RESTING, "0")
+# Fills reported both ways are never added up, and fills can come first.
+run("filled reply, then its userFills: counted once", [PLACE, sent(1, "Place"), filled_reply(1), fills("0.001")],
+    R.FILLED, "0.001")
+run("userFills first, then the filled reply", [PLACE, sent(1, "Place"), resting(1), fills("0.001"), filled_reply(1)],
+    R.FILLED, "0.001")
+run("fill before the oid is known: kept, applied on the reply",
+    [PLACE, sent(1, "Place"), fills("0.0004"), resting(1)], R.RESTING, "0.0004")
+run("whole fill before the oid is known: filled on the reply",
+    [PLACE, sent(1, "Place"), fills("0.001"), resting(1)], R.FILLED, "0.001")
+run("fill before the oid, and its repeat: counted once",
+    [PLACE, sent(1, "Place"), fills("0.0004"), fills("0.0004"), resting(1)], R.RESTING, "0.0004")
+run("fill carrying our cloid: matched at once", [PLACE, sent(1, "Place"), ws({"channel": "userFills", "data": {
+    "isSnapshot": False, "user": "0xabc", "fills": [{"coin": "BTC", "px": "38737.0", "sz": "0.0004", "oid": OID,
+                                                      "tid": 9, "cloid": CLOID}]}})], R.PLACE_REQUESTED, "0.0004")
+run("partial fills, then the update says filled", [PLACE, sent(1, "Place"), resting(1), fills("0.0004"),
+    update("filled")], R.FILLED, "0.001")
 # Exchange-side cancels and other orders.
 run("dead man's switch cancel", [PLACE, sent(1, "Place"), resting(1), update("scheduledCancel")], R.CANCELLED)
 run("rejected by a specific reason", [PLACE, sent(1, "Place"), update("tickRejected")], R.REJECTED)

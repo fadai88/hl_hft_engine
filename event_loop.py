@@ -157,14 +157,22 @@ class EventLoop:
 
     def _run_thread_callbacks(self):
         self.wakeup.drain()
-        while True:
+        try:
+            while True:
+                with self._thread_lock:
+                    if not self._thread_callbacks:
+                        return None
+                    callback = self._thread_callbacks.popleft()
+                reason = callback()
+                if reason:
+                    return reason
+        finally:
+            # Leaving early (a stop reason, or an exception) with callbacks
+            # still queued: the wake-up byte for them was drained above, so
+            # notify again or they'd wait for some unrelated wake-up.
             with self._thread_lock:
-                if not self._thread_callbacks:
-                    return None
-                callback = self._thread_callbacks.popleft()
-            reason = callback()
-            if reason:
-                return reason
+                if self._thread_callbacks:
+                    self.wakeup.notify()
 
     # --- running ---
 

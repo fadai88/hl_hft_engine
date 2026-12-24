@@ -104,5 +104,60 @@ check_sig("scheduleCancel time testnet", hl_sign.schedule_cancel_action(12345678
           "0x4e4f2dbd4107c69783e251b7e1057d9f2b9d11cee213441ccfa2be63516dc5bc",
           "0x706c656b23428c8ba356d68db207e11139ede1670481a9e01ae2dfcdb0e1a678", 27)
 
+# Requests the exchange accepted, from your own session logs: every logged
+# post with expiresAfter (each Place) and without (cancels, scheduleCancel).
+# Recomputing the hash from the logged action, nonce and expiresAfter and
+# recovering the signer from the logged signature must give the API wallet
+# address in that session's session_config. An exchange that accepted the
+# request computed the same hash, so this checks expires_after against the
+# exchange itself, not against our own code. The logs stay on this machine
+# (they're in .gitignore); without any, this part is skipped.
+import glob
+import json
+from eth_account import Account
+from eth_account.messages import encode_typed_data
+
+checked = {"with expiresAfter": 0, "without": 0}
+for log_path in sorted(glob.glob("logs/session_*.jsonl")):
+    config = None
+    accepted = set()  # post ids the exchange answered with status ok
+    posts = {}
+    for line in open(log_path, encoding="utf-8"):
+        if not line.endswith("\n"):
+            break
+        event = json.loads(line)
+        if event["event"] == "session_config":
+            config = event
+        elif event["event"] == "ws_send" and '"method": "post"' in event["payload"]:
+            request = json.loads(event["payload"])
+            posts[request["id"]] = request["request"]["payload"]
+        elif event["event"] == "ws_receive" and event["payload"].startswith('{"channel":"post"'):
+            data = json.loads(event["payload"])["data"]
+            if data.get("response", {}).get("payload", {}).get("status") == "ok":
+                accepted.add(data["id"])
+    if config is None or config.get("dry_run"):
+        continue
+    for post_id in accepted & set(posts):
+        body = posts[post_id]
+        expires_after = body.get("expiresAfter")
+        connection_id = hl_sign.action_hash(body["action"], body["nonce"], None, expires_after)
+        message = encode_typed_data(full_message=hl_sign._typed_data(connection_id,
+                                                                    config["network"] == "mainnet"))
+        sig = body["signature"]
+        signer = Account.recover_message(message, vrs=(sig["v"], int(sig["r"], 16), int(sig["s"], 16)))
+        name = f"accepted request {log_path[-30:]}#{post_id}"
+        if signer.lower() != config["api_wallet_address"].lower():
+            failures += 1
+            print(f"FAIL  {name}: recovers {signer}, not the session's API wallet")
+        checked["with expiresAfter" if expires_after is not None else "without"] += 1
+if sum(checked.values()):
+    print(f"ok    {checked['with expiresAfter']} accepted requests with expiresAfter and "
+          f"{checked['without']} without recover the session's API wallet")
+    if not checked["with expiresAfter"]:
+        failures += 1
+        print("FAIL  no accepted request with expiresAfter found in the logs")
+else:
+    print("skip  no live session logs: accepted-request check not run")
+
 print("PASS: all signing vectors match" if failures == 0 else f"FAIL: {failures} mismatches")
 sys.exit(1 if failures else 0)

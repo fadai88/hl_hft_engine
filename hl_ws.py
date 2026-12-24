@@ -1,6 +1,8 @@
 # The WebSocket protocol over an hl_conn.TlsConnection, driven by the event
 # loop: the upgrade, text messages in and out, pings, and the close handshake.
 # wsproto does the framing; nothing here touches a socket.
+import time
+
 from wsproto import WSConnection, ConnectionType
 from wsproto.connection import ConnectionState
 from wsproto.events import (Request, AcceptConnection, RejectConnection, CloseConnection,
@@ -13,6 +15,8 @@ import logger
 HANDSHAKE_TIMEOUT = 10  # seconds
 # How long to wait for the server's reply to our close frame.
 CLOSE_TIMEOUT = 5  # seconds
+# How often keep_alive() checks for silence and whether a ping is due.
+KEEPALIVE_CHECK = 1.0  # seconds
 
 
 class WsProtocol:
@@ -34,6 +38,9 @@ class WsProtocol:
         self.ended = False    # nothing more will happen on this WebSocket
         self.chunks = []      # parts of a text message still arriving
         self.timer = None
+        self.keepalive_timer = None
+        self.last_received = None  # monotonic time data last arrived
+        self.last_ping = None
 
     @property
     def conn_id(self):
@@ -57,6 +64,7 @@ class WsProtocol:
                                "ws_upgrade_timeout")
 
     def on_data(self, data):
+        self.last_received = time.monotonic()
         try:
             self.ws.receive_data(data)
             for event in self.ws.events():
@@ -105,6 +113,7 @@ class WsProtocol:
                     self.on_message(text)
         elif isinstance(event, CloseConnection):
             self.ended = True
+            self._stop_keepalive()
             logger.log("ws_closed_by_peer", conn_id=conn_id, code=event.code, reason=event.reason)
             reply = event.response()
             logger.log("ws_close_reply", conn_id=conn_id, code=reply.code, reason=reply.reason)
@@ -117,6 +126,7 @@ class WsProtocol:
 
     def on_closed(self, why):
         self._cancel_timer()
+        self._stop_keepalive()
         if self.closing and not self.ended:
             logger.log("ws_close_unacknowledged", conn_id=self.conn_id, why=why)
         self.ended = True
@@ -131,9 +141,40 @@ class WsProtocol:
         logger.log("ws_send", conn_id=self.conn_id, payload=text)
         self.conn.send(self.ws.send(TextMessage(data=text)))
 
+    def keep_alive(self, ping_text, ping_interval, silence_timeout):
+        """Send `ping_text` every `ping_interval` seconds, and treat the
+        connection as dead if nothing at all arrives for `silence_timeout`.
+
+        A dead network path often shows nothing: no FIN, no reset, no
+        error, just no more data. TCP itself would wait many minutes; this
+        notices within the timeout. The ping makes the server answer even
+        when no subscription has news, so silence really means a problem.
+        """
+        self.last_received = self.last_ping = time.monotonic()
+
+        def check():
+            now = time.monotonic()
+            silent = now - self.last_received
+            if silent > silence_timeout:
+                self._stop_keepalive()
+                logger.log("ws_silent", conn_id=self.conn_id, seconds=round(silent, 3),
+                           timeout=silence_timeout)
+                return self.conn.fail(TimeoutError(f"nothing received for {silent:.1f} s"), "ws_silent")
+            if now - self.last_ping >= ping_interval:
+                self.last_ping = now
+                self.send_text(ping_text)
+            return None
+        self.keepalive_timer = self.conn.loop.call_every(KEEPALIVE_CHECK, check)
+
+    def _stop_keepalive(self):
+        if self.keepalive_timer is not None:
+            self.keepalive_timer.cancel()
+            self.keepalive_timer = None
+
     def close(self, code=1000, reason="client closing"):
         """Start the close handshake, then close TLS and TCP. Never raises;
         the connection's state is `closed` once it's all done."""
+        self._stop_keepalive()
         if self.closing or self.conn.state is None:
             return None  # already closing, or never started
         self.closing = True

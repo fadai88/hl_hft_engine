@@ -194,6 +194,11 @@ class TlsConnection:
                 self.send_timer = None
         return None
 
+    def _flush_tls_output(self):
+        if self.outgoing.pending and self.state in (OPEN, CLOSING, HANDSHAKING):
+            return self._flush()
+        return None
+
     def _send_timeout(self):
         self.send_timer = None
         logger.log("send_timeout", conn_id=self.conn_id, unsent_bytes=len(self.unsent), timeout=SEND_TIMEOUT)
@@ -252,6 +257,7 @@ class TlsConnection:
                 break
             except ssl.SSLError as e:
                 logger.log("protocol_error", conn_id=self.conn_id, error=str(e))
+                self._flush_tls_output()  # the alert OpenSSL wrote, telling the server why
                 return first_reason or self.fail(e, "protocol_error")
             if not chunk:
                 # The server's close_notify: TLS is over, though TCP isn't yet.
@@ -263,7 +269,9 @@ class TlsConnection:
                                                   "tls_closed_by_peer")
             reason = self.protocol.on_data(chunk)
             first_reason = first_reason or reason
-        return first_reason
+        # Reading can make TLS write too (a TLS 1.3 key update needs an
+        # answer): send it now, not whenever we next happen to send.
+        return self._flush_tls_output() or first_reason
 
     # --- closing ---
 

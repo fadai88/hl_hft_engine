@@ -42,6 +42,10 @@ MAX_CANCEL_ATTEMPTS = 3
 # event, so replay switches to shutdown at exactly the same point.
 SHUTDOWN_EVENT = "shutdown_requested"
 
+# Logged at startup with the account's positions and open orders, as the
+# exchange reported them before this session did anything.
+SNAPSHOT_EVENT = "account_snapshot"
+
 
 class StateMachine:
     def __init__(self):
@@ -57,6 +61,10 @@ class StateMachine:
         self.cloid_base = None
         self.next_cloid = 1
         self.updates_since_place = 0
+        # From account_snapshot: coin -> signed position size (negative = short).
+        self.positions = {}
+        # Set when the strategy must not place anything, with the reason.
+        self.trading_blocked = None
 
     def _new_cloid(self):
         n = self.cloid_base | self.next_cloid
@@ -74,6 +82,8 @@ class StateMachine:
 
         if kind == SHUTDOWN_EVENT:
             self.shutting_down = True
+        elif kind == SNAPSHOT_EVENT:
+            self._apply_snapshot(event)
 
         payload = json.loads(event["payload"]) if kind == "ws_receive" else None
         for cloid, old, new, why in self.orders.on_event(event, payload):
@@ -101,7 +111,7 @@ class StateMachine:
                     # while shutting down or while the WebSocket isn't open:
                     # after a reconnect, the book would be stale until fresh
                     # messages arrive.
-                    if self.shutting_down or not self.ws_open:
+                    if self.shutting_down or not self.ws_open or self.trading_blocked:
                         return None
                     return self._test_strategy(event)
 
@@ -112,7 +122,23 @@ class StateMachine:
                 self.ws_open = True
             elif kind in WS_CLOSE_EVENTS:
                 self.ws_open = False
+                # Nothing updates the book any more: forget it, so nothing
+                # (a timer-driven decision, say) can act on stale prices.
+                self.best_bid = self.best_ask = None
         return None
+
+    def _apply_snapshot(self, event):
+        self.positions = {p["coin"]: Decimal(p["size"]) for p in event.get("positions", [])
+                          if p.get("coin") is not None and p.get("size") is not None}
+        open_orders = event.get("open_orders", [])
+        print(event["ts"], f"Account: positions {self.positions or 'none'}, "
+                           f"{len(open_orders)} open order(s)")
+        if open_orders:
+            # Orders this session didn't place, and so doesn't track: it can't
+            # tell what they'd do to inventory, and won't cancel them. Trading
+            # around them would be guessing. Cancel them by hand first.
+            self.trading_blocked = f"{len(open_orders)} open order(s) at startup"
+            print(event["ts"], f"Not trading: {self.trading_blocked}; cancel them first")
 
     def _test_strategy(self, event):
         """Place one BTC buy 10% below the best bid (it can't fill), then

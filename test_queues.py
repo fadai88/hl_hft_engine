@@ -92,6 +92,26 @@ q.close()
 thread.join(2)
 check("closed: reader stops", not thread.is_alive() and len(got) == 1, len(got))
 
+# 5b. The writer's last events and close() come right after the reader hit
+#     end of file: the reader must still read them all before it stops.
+#     (It used to see "closed" and stop without reading them.) A race, so
+#     tried many times, with the reader waiting at end of file each time.
+missed = 0
+for attempt in range(300):
+    path = os.path.join(tmp, f"race_{attempt}.jsonl")
+    q = queues.EventQueue(path)
+    q.append({"event": "e", "n": 0})
+    got, thread = live_reader(path, q)
+    while not got:
+        time.sleep(0.0001)  # the reader has read event 0 and is at end of file
+    q.append({"event": "e", "n": 1})
+    q.append({"event": "session_end", "n": 2})
+    q.close()
+    thread.join(2)
+    if [e["n"] for _, e in got] != [0, 1, 2]:
+        missed += 1
+check("close race: last events never missed (300 tries)", missed == 0, f"{missed} runs missed events")
+
 # 6. A writer in another process (no EventQueue to wake us): the reader
 #    polls, and waits for a line the writer is halfway through.
 path = os.path.join(tmp, "other_process.jsonl")

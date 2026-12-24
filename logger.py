@@ -61,16 +61,3 @@ def close_log():
         log("session_end")
         _events.close()
         _events = None
-
-# The kernel's receive time (CLOCK_REALTIME, ns) of the packet being processed
-# right now, set by hl_conn around the handling of each read. Every event
-# logged meanwhile was caused by that packet, so it carries the time as
-# kernel_ts: `ts - kernel_ts` is how long the data waited between arriving
-# and being logged (in the kernel's buffer, then decryption and parsing).
-_kernel_ts = None
-
-
-def set_kernel_ts(ns):
-    """Set (or with None clear) the kernel_ts attached to events logged from now on."""
-    global _kernel_ts
-    _kernel_ts = ns
