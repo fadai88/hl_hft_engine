@@ -158,5 +158,14 @@ for _ in range(state_machine.CANCEL_AFTER_UPDATES):
         s.sent(out[0]); s.cancel_ok(out[0])
 check("already cancelled: nothing to do", s.shutdown() == [] and s.sm.shutdown_complete())
 
+# 10. Quiet market: no message at all after shutdown, only timer events.
+#     The order still becomes unknown after 10 s, and is cancelled.
+s = Session()
+p = s.place(); place_mono = s.mono; s.sent(p)
+s.shutdown()
+check("quiet: nothing at 9 s", s.feed({"event": "timer", "n": 9}, at=place_mono + 9 * S) == [])
+d = s.feed({"event": "timer", "n": 11}, at=place_mono + 11 * S)
+check("quiet: timer event alone cancels once unknown", kinds(d) == ["Cancel"], d)
+
 print("PASS: all shutdown cases" if failures == 0 else f"FAIL: {failures} cases")
 sys.exit(1 if failures else 0)

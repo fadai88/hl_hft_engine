@@ -121,12 +121,27 @@ network thread (main.py)                       reader thread (log_reader.py)
 - **The reader thread** follows the log and feeds each event to the state
   machine. The state machine uses only the event's contents: never the clock,
   never anything random. That's what makes replay exact.
-- **The event loop** (`event_loop.py`): the network thread waits in one
-  `epoll` on the WebSocket and on a wake-up socket pair. The reader thread
-  writes to that pair whenever it queues an action, so an action is sent as
-  soon as it's decided, not at the next poll. The loop also wakes every
-  0.5 s for the dead man's switch's timers. A second connection is one more
-  `add_reader`.
+- **The reactor** (`event_loop.py`): the network thread never blocks. It
+  waits in one `epoll` on every connection, on a wake-up socket pair and on
+  timers, and calls back whichever is ready:
+  - **Connections** (`hl_conn.py`) are state machines, non-blocking from
+    `connect()` on: resolving, connecting, TLS handshaking, open, closing,
+    closed (or broken). Each wait (connect 5 s, TLS 10 s, WebSocket upgrade
+    10 s, HTTP response 10 s, an unsent byte 2 s) is a timer, not a blocking
+    call. DNS is the one call the standard library can only make blocking,
+    so it runs in a helper thread that hands its answer back to the loop.
+    The HTTP and WebSocket connections open at the same time. Above each
+    connection sits a protocol, `hl_ws.WsProtocol` or `hl_http.HttpProtocol`.
+  - **The action queue**: the reader thread writes to the wake-up pair
+    whenever it queues an action, so an action is sent as soon as it's
+    decided.
+  - **A timer event** is logged every second, so the state machine sees time
+    pass even when nothing arrives: an order with no reply becomes `unknown`
+    on time in a quiet market. Being logged, it replays like anything else.
+  - **Closing** runs on the loop too: every connection's close handshake at
+    once, dropped after 12 s if it hasn't finished.
+
+  A second venue is one more connection on the same loop.
 - **If the reader thread crashes**, it wakes the event loop as it ends; the
   network thread notices at once,
   logs `reader_dead` with the reason and ends the session: nothing would be
@@ -166,17 +181,16 @@ network thread (main.py)                       reader thread (log_reader.py)
 
 | File | What it does |
 |---|---|
-| `main.py` | Live session: opens the connections, runs the event loop, carries out actions, runs the shutdown handover and closes every layer politely. |
+| `main.py` | Live session: opens the connections, runs the event loop and the timer event, carries out actions, runs the shutdown handover and closes every layer politely. |
 | `config.py` | Loads settings from the environment and `.env`; refuses unsafe ones. |
 | `hl_exchange.py` | `OrderSender`: nonce, post id, signing and sending of each action, or the reason it isn't sent. |
 | `hl_sign.py` | Builds exchange actions (order, cancel by cloid, schedule cancel) and signs them (msgpack, keccak, EIP-712). |
 | `test_hl_sign.py` | Checks `hl_sign` against the official SDK's signing test vectors. |
-| `hl_tcp.py` | TCP connect and close, with DNS resolution logged. |
-| `hl_tls.py` | TLS over `MemoryBIO`: handshake, flushing outgoing bytes, close_notify. |
-| `hl_http.py` | One HTTP/1.1 request and response with `h11`. |
-| `hl_ws.py` | WebSocket handshake, send, `WsReader` (non-blocking receive for the event loop: pings, server close), polite close. |
-| `event_loop.py` | The `epoll` event loop, the wake-up socket pair and the queue that uses it. |
-| `test_event_loop.py` | Event loop cases: wake-ups from another thread, timeouts, stop reasons, removed readers. |
+| `event_loop.py` | The reactor: `epoll`, timers, the wake-up socket pair and the queue that uses it. |
+| `hl_conn.py` | One non-blocking TCP + TLS (`MemoryBIO`) connection: DNS, connect, handshake, send buffer, close_notify, every timeout. |
+| `hl_ws.py` | `WsProtocol`: WebSocket upgrade, messages, pings, both close handshakes, with `wsproto`. |
+| `hl_http.py` | `HttpProtocol`: one HTTP/1.1 request and response with `h11`, then close. |
+| `test_event_loop.py` | Reactor cases, and connections end to end against a local TLS server: upgrade, messages, pings, closes, HTTP, timeouts, refused and dropped connections. |
 | `logger.py` | Writes the session log: one JSON object per line, flushed immediately. |
 | `log_reader.py` | Follows a log file (live) or reads a finished one (replay) and feeds it to the state machine. |
 | `state_machine.py` | The strategy. For now, a test rule: one BTC buy 10% below the best bid, cancelled after 10 book updates once the exchange reports it resting. |

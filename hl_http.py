@@ -1,74 +1,91 @@
-import ssl, time, h11
-import hl_tcp, hl_tls, logger # type: ignore
+# One HTTP/1.1 request and its response over an hl_conn.TlsConnection,
+# driven by the event loop. h11 does the parsing; nothing here touches a socket.
+import h11
 
-# How long a whole response may take, from the request being sent to its last
-# byte. Without a limit, a server that goes silent would block recv() forever.
+import logger
+
+# How long the whole response may take, from the request to its last byte.
 RESPONSE_TIMEOUT = 10  # seconds
 
 
 class HTTPStatusError(Exception):
     """The server answered, but not with the status code we needed."""
 
-def send_request(sock, ssl_obj, outgoing, conn, path, body, hostname, *, conn_id):
-    request = h11.Request(method="POST",
-            target=path,
-            headers=[("Host", hostname), 
-                ("Content-Type", "application/json"),
-                ("Content-Length", str(len(body)))])
 
-    chunks = [
-        conn.send(request),
-        conn.send(h11.Data(data=body)),
-        conn.send(h11.EndOfMessage()),
-    ]
-    payload = b"".join(chunk for chunk in chunks if chunk)
-    logger.log("http_request", conn_id=conn_id, method=request.method.decode(), target=request.target.decode(), 
-            headers=[(header[0].decode(), header[1].decode()) for header in request.headers], body=body.decode())
-    ssl_obj.write(payload)
-    hl_tls.flush_outgoing(sock, outgoing)
+class HttpProtocol:
+    """Sends one POST as soon as the connection is open, collects the
+    response (`response` is (status code, body bytes) once it's complete),
+    then closes the connection."""
 
+    def __init__(self, host, path, body):
+        self.host, self.path, self.body = host, path, body
+        self.conn = None  # set by TlsConnection
+        self.h11 = h11.Connection(our_role=h11.CLIENT)
+        self.status_code = None
+        self.body_received = b""
+        self.response = None
+        self.timer = None
 
-def read_response(sock, ssl_obj, incoming, conn, timeout=RESPONSE_TIMEOUT, *, conn_id):
-    status_code = None
-    body_bytes = b""
-    done = False
-    deadline = time.monotonic() + timeout
-    # Read response
-    while not done:
+    @property
+    def conn_id(self):
+        return self.conn.conn_id
+
+    def on_open(self):
+        request = h11.Request(method="POST", target=self.path,
+                              headers=[("Host", self.host),
+                                       ("Content-Type", "application/json"),
+                                       ("Content-Length", str(len(self.body)))])
+        payload = b"".join(chunk for chunk in (self.h11.send(request),
+                                               self.h11.send(h11.Data(data=self.body)),
+                                               self.h11.send(h11.EndOfMessage())) if chunk)
+        logger.log("http_request", conn_id=self.conn_id, method=request.method.decode(),
+                   target=request.target.decode(),
+                   headers=[(name.decode(), value.decode()) for name, value in request.headers],
+                   body=self.body.decode())
+        self.timer = self.conn.loop.call_later(RESPONSE_TIMEOUT, self._timeout)
+        return self.conn.send(payload)
+
+    def _timeout(self):
+        self.timer = None
+        logger.log("http_response_timeout", conn_id=self.conn_id, timeout=RESPONSE_TIMEOUT,
+                   status_code=self.status_code, body_bytes_received=len(self.body_received))
+        return self.conn.fail(TimeoutError(f"no complete HTTP response within {RESPONSE_TIMEOUT} s"),
+                               "http_response_timeout")
+
+    def on_data(self, data):
+        if self.response is not None:
+            return None  # one request per connection: nothing more is expected
         try:
-            data = hl_tcp.recv_until(sock, deadline)
-            if data is None:
-                logger.log("http_response_timeout", conn_id=conn_id, timeout=timeout,
-                           status_code=status_code, body_bytes_received=len(body_bytes))
-                raise TimeoutError(f"no complete HTTP response within {timeout} s")
-            if not data:
-                logger.log("tcp_closed_by_peer", conn_id=conn_id)
-                raise ConnectionError("Connection closed by server")
-            incoming.write(data)
+            self.h11.receive_data(data)
             while True:
-                try:
-                    incoming_data = ssl_obj.read(65536)
-                    conn.receive_data(incoming_data)
-                    if not incoming_data:
-                        logger.log("tls_closed_by_peer", conn_id=conn_id)
-                        break
-                except ssl.SSLWantReadError:
-                    break
-            while True:
-                event = conn.next_event()
+                event = self.h11.next_event()
                 if event is h11.NEED_DATA:
-                    break
-                elif isinstance(event, h11.Response):
-                    decoded_byte_pairs = [(byte_pair[0].decode("utf-8"), byte_pair[1].decode("utf-8")) for byte_pair in event.headers]
-                    logger.log("http_response_headers", conn_id=conn_id, status_code=event.status_code, headers=decoded_byte_pairs)
-                    status_code = event.status_code
+                    return None
+                if isinstance(event, h11.Response):
+                    headers = [(name.decode(), value.decode()) for name, value in event.headers]
+                    logger.log("http_response_headers", conn_id=self.conn_id,
+                               status_code=event.status_code, headers=headers)
+                    self.status_code = event.status_code
                 elif isinstance(event, h11.Data):
-                    body_bytes += event.data
+                    self.body_received += event.data
                 elif isinstance(event, h11.EndOfMessage):
-                    logger.log("http_response_body", conn_id=conn_id, body=body_bytes.decode())
-                    done = True
-                    break
+                    logger.log("http_response_body", conn_id=self.conn_id, body=self.body_received.decode())
+                    if self.timer is not None:
+                        self.timer.cancel()
+                        self.timer = None
+                    self.response = (self.status_code, self.body_received)
+                    # One request per connection: close it now, or a server
+                    # closing the idle connection later would look like a
+                    # failure in the middle of the session.
+                    return self.conn.close()
         except h11.RemoteProtocolError as e:
-            logger.log("http_protocol_error", conn_id=conn_id, error=str(e))
-            raise
-    return status_code, body_bytes
+            logger.log("http_protocol_error", conn_id=self.conn_id, error=str(e))
+            return self.conn.fail(e, "http_protocol_error")
+
+    def on_closed(self, why):
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+
+    def close(self):
+        return self.conn.close()

@@ -8,11 +8,8 @@
 import json
 import time
 
-from wsproto.connection import ConnectionState
-
 import actions
 import hl_sign
-import hl_ws
 import logger
 
 # A Place that reaches the exchange later than this after signing is rejected
@@ -33,16 +30,16 @@ class OrderSender:
     def __init__(self, settings, asset_index):
         self.settings = settings
         self.asset_index = asset_index  # coin name -> asset number, from meta
-        self.connection = None          # (sock, ssl_obj, outgoing, ws, conn_id)
+        self.connection = None          # the hl_ws.WsProtocol orders go out on
         self.last_nonce = 0
         self.next_post_id = 1
 
-    def attach(self, sock, ssl_obj, outgoing, ws, conn_id):
-        """Use this WebSocket for orders, once it's open."""
-        self.connection = (sock, ssl_obj, outgoing, ws, conn_id)
+    def attach(self, ws):
+        """Use this WebSocket (an hl_ws.WsProtocol) for orders, once it's open."""
+        self.connection = ws
 
     def _connection_open(self):
-        return self.connection is not None and self.connection[3].state is ConnectionState.OPEN
+        return self.connection is not None and self.connection.is_open()
 
     def _next_nonce(self):
         # The clock in ms, but never equal to or below the previous nonce: the
@@ -115,12 +112,11 @@ class OrderSender:
         request = {"method": "post", "id": post_id, "request": {"type": "action", "payload": payload}}
 
         logger.log(sent_event, **fields, post_id=post_id, nonce=nonce, expires_after=expires_after)
-        sock, ssl_obj, outgoing, ws, conn_id = self.connection
         try:
-            hl_ws.ws_send_text(sock, ssl_obj, outgoing, ws, json.dumps(request), conn_id=conn_id)
+            self.connection.send_text(json.dumps(request))
         except OSError as e:
-            # Timeout or reset: part of the request may be on the wire, so the
-            # stream can't be used again. Later requests see connection_closed.
+            # The connection broke: part of the request may be on the wire, so
+            # the stream can't be used again. Later requests see connection_closed.
             # Whether this one reached the exchange is unknown until its
             # effect (an orderUpdates, say) arrives, or doesn't.
             self.connection = None

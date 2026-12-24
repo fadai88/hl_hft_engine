@@ -30,6 +30,12 @@ ACTION_EVENTS = {"action"}
 CANCEL_AFTER_UPDATES = 10
 MAX_CANCEL_ATTEMPTS = 3
 
+# The network thread logs a "timer" event every second. It needs no case of
+# its own here: every event, this one included, moves the clock that order
+# reply timeouts run on (orders.OrderTracker), so time passes for the state
+# machine even when no message arrives. A strategy that acts on time alone
+# would act on it.
+
 # The network thread logs this before it starts closing connections. From then
 # on the strategy places nothing new: the state machine only cancels what is
 # still open, and says when it's done (shutdown_complete). It's an ordinary log

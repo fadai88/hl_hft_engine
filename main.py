@@ -1,22 +1,48 @@
-import logger, hl_tcp, hl_tls, hl_http, hl_ws # type: ignore
-import h11, json, time, threading
-import log_reader
-from wsproto.connection import ConnectionState
-from wsproto.utilities import ProtocolError
-import queue
 import functools
+import json
+import queue
+import ssl
+import threading
+import time
+
+from wsproto.utilities import ProtocolError
+
 import config
 import dead_mans_switch
 import event_loop
+import hl_conn
 import hl_exchange
+import hl_http
+import hl_ws
+import log_reader
+import logger
 
 PORT = 443
 
-def close_step(step, conn_id, func, *args):
-    try:
-        func(*args, conn_id=conn_id)
-    except (OSError, ProtocolError) as e:
-        logger.log("close_error", conn_id=conn_id, step=step, error_type=type(e).__name__, error=str(e))
+# Every connection gets an id that appears in all of its events, so the log
+# shows which connection opened, failed or closed.
+HTTP_ID = "http_1"
+WS_ID = "ws_1"
+
+# How long a session trades before shutting down by itself.
+SESSION_DURATION = 30  # seconds
+
+# A timer event is logged this often, so the state machine sees time pass even
+# when no message arrives (order reply timeouts, say). Being logged, it
+# replays exactly like any other event.
+TIMER_INTERVAL = 1.0  # seconds
+
+# How long opening both connections may take altogether. Each step has its
+# own, shorter timeout (connect 5 s, TLS 10 s, upgrade 10 s, response 10 s);
+# this only catches a step that has none, such as DNS.
+SETUP_TIMEOUT = 30  # seconds
+
+# How long the polite close of every connection may take before the rest are
+# simply dropped. The WebSocket's close handshake allows 5 s, then TLS 5 s.
+CLOSE_TIMEOUT = 12  # seconds
+
+# Errors a connection raises when it breaks.
+CONNECTION_ERRORS = (OSError, ProtocolError, ssl.SSLError)
 
 
 class ReaderDiedError(Exception):
@@ -69,10 +95,17 @@ class Reader:
         self.thread.join()
 
 
-# How long the event loop may sleep with nothing happening: the dead man's
-# switch renews and checks for unanswered requests at this resolution. The
-# reader thread wakes the loop itself, so this isn't a polling delay.
-TICK_INTERVAL = 0.5  # seconds
+class Ticker:
+    """Logs a timer event every TIMER_INTERVAL, for the state machine."""
+
+    def __init__(self, loop):
+        self.count = 0
+        loop.call_every(TIMER_INTERVAL, self._tick)
+
+    def _tick(self):
+        self.count += 1
+        logger.log("timer", n=self.count)
+        return None
 
 
 def drain_actions(reader, sender, switch):
@@ -96,8 +129,10 @@ def drain_actions(reader, sender, switch):
         logger.log("reader_dead", error=reader.error)
         raise ReaderDiedError(reader.error)
     # Renew the dead man's switch when due; a failed or unconfirmed set
-    # raises DeadMansSwitchError, which ends the session the same way.
+    # raises DeadMansSwitchError, which ends the session the same way. The
+    # timer event wakes the loop every second, so this runs at least that often.
     switch.tick()
+    return None
 
 
 # How long shutdown may take: long enough for an order still in flight to be
@@ -117,20 +152,7 @@ def _execute_during_handover(sender, item):
         pass
 
 
-def ws_usable(ws_reader, sender):
-    """True while the WebSocket can still carry requests and their replies."""
-    return (ws_reader is not None and not ws_reader.broken
-            and ws_reader.ws.state is ConnectionState.OPEN and sender.connection is not None)
-
-
-def drop_ws(loop, ws_reader):
-    """Stop waiting on a WebSocket that's broken or closed: a socket at end of
-    file is readable forever, and would wake the loop in a busy loop."""
-    if ws_reader is not None and loop.has_reader(ws_reader.sock):
-        loop.remove_reader(ws_reader.sock)
-
-
-def hand_over_actions(reader, sender, loop, ws_reader):
+def hand_over_actions(reader, sender, loop):
     """Shutdown handover, run before any connection is closed.
 
     Log shutdown_requested. From then on the state machine places nothing and
@@ -139,12 +161,11 @@ def hand_over_actions(reader, sender, loop, ws_reader):
     cancel attempts). The queue is FIFO, so by then every action it decided
     has been carried out and logged.
 
-    While the WebSocket is usable, the event loop keeps receiving on it: the
-    cancels' confirmations arrive there, and the state machine is waiting for
-    them. Without it, the loop waits on the reader alone: cancels are then
-    logged as not sent, which the state machine sees.
-
-    `ws_reader` is the WsReader, or None if the WebSocket was never opened.
+    The event loop keeps running meanwhile: the cancels' confirmations arrive
+    on the WebSocket if it's still open, and timer events keep the state
+    machine's clock moving (an order with no reply becomes unknown, and is
+    cancelled, even if no message arrives). Without the WebSocket, cancels
+    are logged as not sent, which the state machine sees.
 
     Returns the HandoverDone marker, or None if the reader never sent it
     (timeout, dead reader).
@@ -170,17 +191,15 @@ def hand_over_actions(reader, sender, loop, ws_reader):
         return None if reader.is_alive() else "reader_dead"
 
     while True:
-        if not ws_usable(ws_reader, sender):
-            drop_ws(loop, ws_reader)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             logger.log("reader_handover_timeout", timeout=HANDOVER_TIMEOUT)
             return None
         try:
-            reason = loop.run(remaining, after_events=take_actions, max_wait=TICK_INTERVAL)
-        except (OSError, ProtocolError) as e:
-            # The connection broke mid-handover (the reader is now marked
-            # broken): carry on without it, until the same deadline.
+            reason = loop.run(remaining, after_events=take_actions)
+        except CONNECTION_ERRORS as e:
+            # The connection broke mid-handover; it no longer takes part in
+            # the loop. Carry on without it, until the same deadline.
             logger.log("handover_receive_error", error_type=type(e).__name__, error=str(e))
             continue
         if reason == "handover_done":
@@ -199,7 +218,7 @@ def hand_over_actions(reader, sender, loop, ws_reader):
 CLEAR_TIMEOUT = 5.0  # seconds
 
 
-def finish_dead_mans_switch(switch, sender, loop, ws_reader, handover):
+def finish_dead_mans_switch(switch, sender, loop, ws, handover):
     """After the handover: clear the switch if no order can still be open,
     otherwise leave it armed so the exchange cancels what's left."""
     if not switch.enabled:
@@ -212,27 +231,49 @@ def finish_dead_mans_switch(switch, sender, loop, ws_reader, handover):
     if handover is None or not handover.all_final:
         left_armed("orders may still be open")
         return
-    if not ws_usable(ws_reader, sender):
+    if ws is None or not ws.is_open() or sender.connection is None:
         left_armed("no connection to clear it on")
         return
     try:
         answered = switch.clear()
-        loop.run(CLEAR_TIMEOUT, after_events=lambda: "clear_answered" if answered() else None,
-                 max_wait=TICK_INTERVAL)
-    except (OSError, ProtocolError) as e:
+        loop.run(CLEAR_TIMEOUT, after_events=lambda: "clear_answered" if answered() else None)
+    except CONNECTION_ERRORS as e:
         left_armed(f"clear failed: {type(e).__name__}: {e}")
         return
     if not switch.cleared:
         left_armed("clear not confirmed")
 
 
-# Every connection gets an id that appears in all of its events, so the log
-# shows which connection opened, failed or closed.
-HTTP_ID = "http_1"
-WS_ID = "ws_1"
+def close_connections(loop, protocols):
+    """Close every connection politely, all at once, on the event loop: the
+    WebSocket's close handshake, then TLS close_notify, then TCP. Whatever
+    hasn't finished within CLOSE_TIMEOUT is dropped."""
+    for protocol in protocols:
+        try:
+            protocol.close()
+        except CONNECTION_ERRORS as e:
+            logger.log("close_error", conn_id=protocol.conn.conn_id,
+                       error_type=type(e).__name__, error=str(e))
+    conns = [protocol.conn for protocol in protocols]
 
-# How long a session trades before shutting down by itself.
-SESSION_DURATION = 30  # seconds
+    def all_closed():
+        return "closed" if all(conn.state in (hl_conn.CLOSED, None) for conn in conns) else None
+
+    deadline = time.monotonic() + CLOSE_TIMEOUT
+    while True:
+        remaining = deadline - time.monotonic()
+        try:
+            if remaining <= 0 or loop.run(remaining, after_events=all_closed) == "closed":
+                break
+        except CONNECTION_ERRORS as e:
+            # Connections don't raise once closing has started; this is a
+            # safety net so a surprise can't leave the others open.
+            logger.log("close_error", error_type=type(e).__name__, error=str(e))
+    for conn in conns:
+        if conn.state not in (hl_conn.CLOSED, None):
+            logger.log("close_timeout", conn_id=conn.conn_id, state=conn.state, timeout=CLOSE_TIMEOUT)
+            conn.abort()
+
 
 def session_log_path():
     """One fresh file per run, so a single session can be replayed on its own.
@@ -257,40 +298,42 @@ def main():
     sender = hl_exchange.OrderSender(settings, asset_index={})
     switch = dead_mans_switch.DeadMansSwitch(sender)  # disabled in a dry run
 
-    # One epoll for the whole session: the WebSocket, and the reader thread's
-    # wake-ups. The HTTP connection is only used before the loop starts.
+    # One epoll for the whole session: both connections, the reader thread's
+    # wake-ups, the timer event and every timeout.
     loop = event_loop.EventLoop()
-    wakeup = event_loop.Wakeup()
-    loop.add_reader(wakeup, wakeup.drain)
-    ws_reader = None
+    Ticker(loop)
 
     # The reader follows the log file in its own thread and stops at session_end.
     # Started after open_log so the file it waits for is guaranteed to appear.
-    reader = Reader(log_path, wakeup)
+    reader = Reader(log_path, loop.wakeup)
     reader.start()
 
-    # Each name stays None until that object exists, so the finally block knows
-    # exactly what has to be closed, however far we got.
-    sock_http = ssl_obj_http = incoming_http = outgoing_http = None
-    sock_ws = ssl_obj_ws = incoming_ws = outgoing_ws = ws = None
+    # Both connections open at the same time, each a state machine on the loop.
+    http = hl_http.HttpProtocol(host, "/info", b'{"type": "meta"}')
+    ws = hl_ws.WsProtocol(host, "/ws", on_message=switch.on_message)
+    protocols = []
 
     try:
-        sock_http = hl_tcp.tcp_open(host, PORT, conn_id=HTTP_ID)
-        ssl_obj_http, incoming_http, outgoing_http = hl_tls.tls_handshake(sock_http, host, conn_id=HTTP_ID)
-        conn_http = h11.Connection(our_role=h11.CLIENT)
-        hl_http.send_request(sock_http, ssl_obj_http, outgoing_http, conn_http, "/info", b'{"type": "meta"}', host, conn_id=HTTP_ID)
-        status_code, response_body_bytes = hl_http.read_response(sock_http, ssl_obj_http, incoming_http, conn_http, conn_id=HTTP_ID)
+        for protocol, conn_id in ((http, HTTP_ID), (ws, WS_ID)):
+            hl_conn.TlsConnection(loop, host, PORT, protocol, conn_id=conn_id).start()
+            protocols.append(protocol)
+
+        def ready():
+            drain_actions(reader, sender, switch)
+            return "ready" if http.response is not None and ws.is_open() else None
+        reason = loop.run(SETUP_TIMEOUT, after_events=ready)
+        if reason != "ready":
+            logger.log("setup_failed", reason=reason, timeout=SETUP_TIMEOUT)
+            raise TimeoutError(f"connections not ready within {SETUP_TIMEOUT} s: {reason}")
+
+        status_code, response_body_bytes = http.response
         if status_code != 200:
             raise hl_http.HTTPStatusError(f"HTTP request failed with status code {status_code}")
         meta = json.loads(response_body_bytes.decode("utf-8"))
         # A perp's asset number is its position in the universe. (szDecimals,
         # also in there, will set price and size precision for other coins.)
         sender.asset_index = {coin["name"]: i for i, coin in enumerate(meta["universe"])}
-
-        sock_ws = hl_tcp.tcp_open(host, PORT, conn_id=WS_ID)
-        ssl_obj_ws, incoming_ws, outgoing_ws = hl_tls.tls_handshake(sock_ws, host, conn_id=WS_ID)
-        ws = hl_ws.ws_handshake(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, host, path="/ws", conn_id=WS_ID)
-        sender.attach(sock_ws, ssl_obj_ws, outgoing_ws, ws, WS_ID)
+        sender.attach(ws)
 
         subscriptions = [{"type": "l2Book", "coin": "BTC", "fast": True}]
         if settings.account_address is not None:
@@ -299,23 +342,15 @@ def main():
             subscriptions += [{"type": "orderUpdates", "user": settings.account_address},
                               {"type": "userFills", "user": settings.account_address}]
         for subscription in subscriptions:
-            message = {"method": "subscribe", "subscription": subscription}
-            hl_ws.ws_send_text(sock_ws, ssl_obj_ws, outgoing_ws, ws, json.dumps(message), conn_id=WS_ID)
-        # Sent before any order. Its reply arrives in the receive loop below
-        # (about 1 s later, so the first order may already be out): tick()
-        # ends the session if it's refused or unanswered, except for the
-        # exchange's volume requirement, which only makes it unavailable.
+            ws.send_text(json.dumps({"method": "subscribe", "subscription": subscription}))
+        # Sent before any order. Its reply arrives in the loop below (about
+        # 1 s later, so the first order may already be out): tick() ends the
+        # session if it's refused or unanswered, except for the exchange's
+        # volume requirement, which only makes it unavailable.
         switch.arm()
 
-        ws_reader = hl_ws.WsReader(sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws,
-                                   conn_id=WS_ID, on_message=switch.on_message)
-        loop.add_reader(sock_ws, ws_reader.on_readable)
-        # Anything that arrived together with the handshake is already
-        # buffered, and epoll would never report it.
-        reason = ws_reader.process_buffered()
-        if reason is None:
-            reason = loop.run(SESSION_DURATION, max_wait=TICK_INTERVAL,
-                              after_events=functools.partial(drain_actions, reader, sender, switch))
+        reason = loop.run(SESSION_DURATION,
+                          after_events=functools.partial(drain_actions, reader, sender, switch))
         logger.log("event_loop_stopped", reason=reason)
 
     except BaseException as e:
@@ -327,28 +362,19 @@ def main():
         # First, while the connections are still open: collect and log every action
         # decided so far. Runs on every exit path, including errors and Ctrl+C.
         try:
-            handover = hand_over_actions(reader, sender, loop, ws_reader)
-            finish_dead_mans_switch(switch, sender, loop, ws_reader, handover)
+            handover = hand_over_actions(reader, sender, loop)
+            finish_dead_mans_switch(switch, sender, loop, ws if ws in protocols else None, handover)
         except Exception as e:
             # Whatever went wrong, the connections below must still be closed.
             logger.log("handover_error", error_type=type(e).__name__, error=str(e))
 
-        if ws is not None:
-            close_step("ws_close", WS_ID, hl_ws.ws_close, sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws, ws)
-        if ssl_obj_ws is not None:
-            close_step("tls_close_ws", WS_ID, hl_tls.tls_close, sock_ws, ssl_obj_ws, incoming_ws, outgoing_ws)
-        if sock_ws is not None:
-            close_step("tcp_close_ws", WS_ID, hl_tcp.tcp_close, sock_ws)
-
-        if ssl_obj_http is not None:
-            close_step("tls_close_http", HTTP_ID, hl_tls.tls_close, sock_http, ssl_obj_http, incoming_http, outgoing_http)
-        if sock_http is not None:
-            close_step("tcp_close_http", HTTP_ID, hl_tcp.tcp_close, sock_http)
+        # WebSocket first, as before, so the log reads the same way; both
+        # close at once on the loop.
+        close_connections(loop, [p for p in (ws, http) if p in protocols])
 
         logger.close_log()  # writes session_end, which tells the reader to stop
         reader.join()
         loop.close()
-        wakeup.close()
 
 
 # Importing main.py (from a test, say) must not start a trading session.
