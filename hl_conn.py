@@ -22,6 +22,7 @@
 import errno
 import socket
 import ssl
+import struct
 import threading
 
 import logger
@@ -31,6 +32,16 @@ HANDSHAKE_TIMEOUT = 10  # seconds for the TLS handshake
 SEND_TIMEOUT = 2        # seconds bytes may wait unsent: a healthy socket never fills up
 TLS_CLOSE_TIMEOUT = 5   # seconds to wait for the server's close_notify
 RECV_SIZE = 65536
+
+# Kernel receive timestamps (step 8). With SO_TIMESTAMPNS on, every recvmsg()
+# also returns the time the kernel received the data, as a struct timespec on
+# CLOCK_REALTIME, the clock `ts` in the log uses, so the two compare directly.
+# Linux's value; Python 3.8's socket module doesn't name it. For TCP, when
+# one read takes in several packets, the time is the LAST packet's: the one
+# that completed whatever the read completes.
+SO_TIMESTAMPNS = getattr(socket, "SO_TIMESTAMPNS", 35)
+TIMESPEC = struct.Struct("qq")  # tv_sec, tv_nsec
+ANCILLARY_SIZE = socket.CMSG_SPACE(TIMESPEC.size)
 
 RESOLVING, CONNECTING, HANDSHAKING, OPEN, CLOSING, CLOSED, BROKEN = (
     "resolving", "connecting", "handshaking", "open", "closing", "closed", "broken")
@@ -51,6 +62,7 @@ class TlsConnection:
         self.timer = None          # the one step timeout running, if any
         self.send_timer = None
         self.closing = False       # close() was called: errors no longer raise
+        self.kernel_timestamps = False
 
     # --- opening ---
 
@@ -82,6 +94,11 @@ class TlsConnection:
         # Send small writes at once: Nagle's algorithm would hold an order
         # back until the previous packet is acknowledged.
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
+            self.kernel_timestamps = True
+        except OSError:
+            self.kernel_timestamps = False  # events then just carry no kernel_ts
         self.state = CONNECTING
         logger.log("tcp_connecting", conn_id=self.conn_id, ip=addr[0], port=self.port)
         err = self.sock.connect_ex(addr)  # the full sockaddr, so IPv6 keeps its scope id
@@ -110,7 +127,7 @@ class TlsConnection:
             return self._connect_failed(err)
         self._cancel_timer()
         self.loop.want_write(self.sock, False)
-        logger.log("tcp_opened", conn_id=self.conn_id)
+        logger.log("tcp_opened", conn_id=self.conn_id, kernel_timestamps=self.kernel_timestamps)
         self.incoming, self.outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
         self.ssl_obj = self.ssl_context.wrap_bio(self.incoming, self.outgoing, server_hostname=self.host)
         self.state = HANDSHAKING
@@ -192,11 +209,20 @@ class TlsConnection:
         if self.state == CONNECTING:
             return self._finish_connect()  # an error is reported as readable too
         try:
-            data = self.sock.recv(RECV_SIZE)
+            data, ancillary, _flags, _addr = self.sock.recvmsg(RECV_SIZE, ANCILLARY_SIZE)
         except BlockingIOError:
             return None
         except OSError as e:
             return self.fail(e, "connection_reset")
+        # Everything logged while this read is handled was caused by it, and
+        # carries its kernel time; cleared however the handling ends.
+        logger.set_kernel_ts(_kernel_time(ancillary))
+        try:
+            return self._handle_read(data)
+        finally:
+            logger.set_kernel_ts(None)
+
+    def _handle_read(self, data):
         if not data:
             if not self.closing:
                 logger.log("tcp_closed_by_peer", conn_id=self.conn_id)
@@ -337,3 +363,12 @@ class TlsConnection:
         if self.timer is not None:
             self.timer.cancel()
             self.timer = None
+
+
+def _kernel_time(ancillary):
+    """The kernel's receive time in ns from recvmsg's ancillary data, or None."""
+    for level, kind, data in ancillary:
+        if level == socket.SOL_SOCKET and kind == SO_TIMESTAMPNS and len(data) >= TIMESPEC.size:
+            seconds, nanoseconds = TIMESPEC.unpack_from(data)
+            return seconds * 1_000_000_000 + nanoseconds
+    return None

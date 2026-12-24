@@ -4,7 +4,9 @@
 # Durations come from mono_ns (the monotonic clock) except the book's age,
 # which compares the exchange's timestamp with our wall clock and so includes
 # the offset between the two clocks (WSL's clock was about 60 ms ahead of
-# the exchange's when measured).
+# the exchange's when measured). kernel_wait and packet_to_send use the
+# kernel's receive time of each packet (kernel_ts, log format 3 on), which is
+# on the same clock as ts, so they have no such offset.
 #
 # Logs from before mono_ns existed (2026-12-06) are skipped. Sessions are
 # grouped by the host they connected to, because testnet and mainnet differ.
@@ -27,8 +29,10 @@ METRICS = [
     ("http_meta", "HTTP /info meta request to response headers"),
     ("book_interval", "time between two l2Book messages"),
     ("book_age", "l2Book exchange time to our receive (includes clock offset)"),
+    ("kernel_wait", "packet received by the kernel to its message logged"),
     ("decide", "triggering message logged to network thread taking the action"),
     ("sign", "action taken to order_sent (signing)"),
+    ("packet_to_send", "triggering packet in the kernel to order_sent: all of it inside this machine"),
     ("reply_Place", "Place sent to the exchange's post reply"),
     ("reply_Cancel", "Cancel sent to the exchange's post reply"),
     ("reply_scheduleCancel", "scheduleCancel sent to its post reply"),
@@ -75,6 +79,8 @@ def measure(events):
     update_wait = {}   # (cloid, kind) -> mono_ns sent, until its orderUpdates arrives
     triggers = {}      # cloid of a Place -> trigger mono_ns
     last_action = None  # mono_ns of the action order_sent follows
+    last_action_kernel = None  # kernel_ts of the packet that triggered it
+    kernel_by_ts = {}   # ts of a received message -> its kernel_ts
     last_book = None
 
     for e in events:
@@ -91,17 +97,23 @@ def measure(events):
         elif kind == "action":
             add("decide", e.get("trigger_mono_ns"), mono)
             last_action = mono
+            last_action_kernel = kernel_by_ts.get(e.get("trigger_ts"))
             if e["kind"] == "Place":
                 triggers[e["cloid"]] = e.get("trigger_mono_ns")
         elif kind == "order_sent":
             add("sign", last_action, mono)
-            last_action = None
+            add("packet_to_send", last_action_kernel, e["ts"])
+            last_action = last_action_kernel = None
             sent[e["post_id"]] = (e["kind"], e["cloid"], mono)
             update_wait[(e["cloid"], e["kind"])] = mono
         elif kind == "schedule_cancel_sent":
             sent[e["post_id"]] = ("scheduleCancel", None, mono)
         elif kind == "ws_receive":
             payload = e["payload"]
+            kernel_ts = e.get("kernel_ts")
+            if kernel_ts is not None:
+                kernel_by_ts[e["ts"]] = kernel_ts
+                add("kernel_wait", kernel_ts, e["ts"])
             # Cheap checks first: almost every message is a book update.
             if payload.startswith('{"channel":"l2Book"'):
                 if last_book is not None:

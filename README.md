@@ -176,6 +176,15 @@ network thread (main.py)                       reader thread (log_reader.py)
 - **Every log event** has `ts`, the wall clock in nanoseconds (comparable with
   exchange timestamps), and `mono_ns`, the monotonic clock (for durations and
   latency). Connection events also carry a `conn_id` (`http_1`, `ws_1`).
+- **Kernel receive timestamps**: every connection turns on `SO_TIMESTAMPNS`
+  and reads with `recvmsg`, which also returns when the kernel received the
+  data. Every event a received packet caused (a message, a reply, the pong
+  it triggered) carries that time as `kernel_ts`, on the same clock as `ts`.
+  `ts - kernel_ts` is how long the data waited before the loop logged it.
+  When one read takes in several packets, it's the last packet's time: the
+  one that completed the event. The latency report shows it as
+  `kernel_wait`, and `packet_to_send` measures from the triggering packet to
+  the order going out.
 
 ## Files
 
@@ -187,7 +196,7 @@ network thread (main.py)                       reader thread (log_reader.py)
 | `hl_sign.py` | Builds exchange actions (order, cancel by cloid, schedule cancel) and signs them (msgpack, keccak, EIP-712). |
 | `test_hl_sign.py` | Checks `hl_sign` against the official SDK's signing test vectors. |
 | `event_loop.py` | The reactor: `epoll`, timers, the wake-up socket pair and the queue that uses it. |
-| `hl_conn.py` | One non-blocking TCP + TLS (`MemoryBIO`) connection: DNS, connect, handshake, send buffer, close_notify, every timeout. |
+| `hl_conn.py` | One non-blocking TCP + TLS (`MemoryBIO`) connection: DNS, connect, handshake, send buffer, close_notify, every timeout, kernel receive timestamps. |
 | `hl_ws.py` | `WsProtocol`: WebSocket upgrade, messages, pings, both close handshakes, with `wsproto`. |
 | `hl_http.py` | `HttpProtocol`: one HTTP/1.1 request and response with `h11`, then close. |
 | `test_event_loop.py` | Reactor cases, and connections end to end against a local TLS server: upgrade, messages, pings, closes, HTTP, timeouts, refused and dropped connections. |

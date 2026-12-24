@@ -2,7 +2,7 @@
 # reasons), and the non-blocking connections on it, end to end against a
 # local TLS server with its own throwaway certificate: TCP connect, TLS,
 # WebSocket upgrade, messages, pings, both close handshakes, HTTP, and the
-# timeout and failure paths.
+# timeout and failure paths, and the kernel receive timestamps.
 #
 # Needs the openssl command (for the certificate). Usage: python3 test_event_loop.py
 import json
@@ -272,6 +272,23 @@ check("ws: log order",
       events)
 check("ws: server saw no error", "error" not in result, result)
 
+# Kernel receive timestamps (step 8): every event a received packet caused
+# carries the kernel's time for it, a little before the event's own ts;
+# events nothing received caused carry none.
+with open(log_path) as f:
+    full = [json.loads(line) for line in f if '"ws_full"' in line]
+received_events = [e for e in full if e["event"] == "ws_receive"]
+check("kernel ts: timestamping on", any(e["event"] == "tcp_opened" and e.get("kernel_timestamps")
+                                        for e in full), full[:5])
+check("kernel ts: on every received message", received_events and all("kernel_ts" in e for e in received_events),
+      received_events)
+check("kernel ts: before the event, by under 1 s",
+      all(0 <= e["ts"] - e["kernel_ts"] < 1_000_000_000 for e in received_events),
+      [(e["ts"] - e["kernel_ts"]) for e in received_events])
+check("kernel ts: also on the pong it caused", all("kernel_ts" in e for e in full if e["event"] == "ws_pong"))
+sent = [e for e in full if e["event"] == "ws_send"]
+check("kernel ts: not on our own send", sent and all("kernel_ts" not in e for e in sent), sent)
+
 # 13. The server closes the WebSocket first: answered, and the loop stops.
 def script_server_closes(tls, ws, result):
     tls.sendall(ws.send(AcceptConnection()))
@@ -393,6 +410,9 @@ ticker = main.Ticker(loop)
 loop.run(0.35)
 main.TIMER_INTERVAL = saved
 check("timer events logged", logged().count("timer") == 3 and ticker.count == 3, ticker.count)
+with open(log_path) as f:
+    timers = [json.loads(line) for line in f if '"timer"' in line]
+check("kernel ts: not on timer events", all("kernel_ts" not in e for e in timers), timers)
 
 loop.close()
 logger.close_log()
