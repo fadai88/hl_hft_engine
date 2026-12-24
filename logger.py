@@ -1,10 +1,11 @@
-import json
-import os
 import time
 
+import queues
+
 # Nothing is opened on import: importing a module must not create or append to
-# a file. main.py opens one fresh file per session with open_log().
-_log_file = None
+# a file. main.py opens one fresh log per session with open_log(). The log is
+# the EventQueue from the network thread to the state machine.
+_events = None
 
 # The kernel's receive time (CLOCK_REALTIME, ns) of the packet being processed
 # right now, set by hl_conn around the handling of each read. Every event
@@ -28,17 +29,17 @@ LOG_FORMAT = 3
 
 
 def open_log(path):
-    global _log_file
-    if _log_file is not None:
+    """Start a fresh log; returns its EventQueue, for a reader in this process."""
+    global _events
+    if _events is not None:
         raise RuntimeError("a log file is already open")
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    # Mode "x" fails if the file exists, so a session never appends to another one.
-    _log_file = open(path, "x", encoding="utf-8")
+    _events = queues.EventQueue(path)
     log("session_start", log_format=LOG_FORMAT)
+    return _events
 
 
 def log(event_type, **details):
-    if _log_file is None:
+    if _events is None:
         raise RuntimeError("logger.open_log() must be called before logging")
     event_dict = {
         # ts: wall clock, comparable with exchange timestamps but can jump
@@ -51,17 +52,15 @@ def log(event_type, **details):
     }
     if _kernel_ts is not None:
         event_dict['kernel_ts'] = _kernel_ts
-    json_string = json.dumps(event_dict) + "\n"
-    _log_file.write(json_string)
-    _log_file.flush()
+    _events.append(event_dict)
 
 
 def close_log():
-    global _log_file
-    if _log_file is not None:
+    global _events
+    if _events is not None:
         log("session_end")
-        _log_file.close()
-        _log_file = None
+        _events.close()
+        _events = None
 
 # The kernel's receive time (CLOCK_REALTIME, ns) of the packet being processed
 # right now, set by hl_conn around the handling of each read. Every event

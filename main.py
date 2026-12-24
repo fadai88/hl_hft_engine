@@ -1,6 +1,5 @@
 import functools
 import json
-import queue
 import ssl
 import threading
 import time
@@ -16,6 +15,7 @@ import hl_http
 import hl_ws
 import log_reader
 import logger
+import queues
 
 PORT = 443
 
@@ -56,11 +56,12 @@ class Reader:
     test, say) can't share a queue.
     """
 
-    def __init__(self, log_path, wakeup):
+    def __init__(self, log_path, wakeup, source=None):
         # put() wakes the network thread's event loop, so an action is sent
         # as soon as it's decided.
-        self.queue = event_loop.NotifyingQueue(wakeup)
+        self.queue = queues.ActionQueue(wakeup)
         self.wakeup = wakeup
+        self.source = source  # the EventQueue being written: wakes the reader per event
         self.error = None  # set if follow_log raised
         self.finished = False  # set as the thread ends, however it ends
         # daemon: if shutdown itself is interrupted (a second Ctrl+C) and never
@@ -71,7 +72,7 @@ class Reader:
 
     def _run(self, log_path):
         try:
-            log_reader.follow_log(log_path, follow=True, q=self.queue)
+            log_reader.follow_log(log_path, follow=True, q=self.queue, source=self.source)
         except BaseException as e:
             # Only the network thread writes the log, so the reason is kept
             # here for it to log once it notices this thread has gone.
@@ -120,9 +121,8 @@ def drain_actions(reader, sender, switch):
     handover, if it died a moment after that loop ended).
     """
     while True:
-        try:
-            item = reader.queue.get_nowait()
-        except queue.Empty:
+        item = reader.queue.poll()
+        if item is None:
             break
         sender.execute(*item)  # a failed send raises: the session ends
     if not reader.is_alive():
@@ -178,9 +178,8 @@ def hand_over_actions(reader, sender, loop):
         """after_events for the loop: a reason to stop, or None."""
         nonlocal done
         while True:
-            try:
-                item = reader.queue.get_nowait()
-            except queue.Empty:
+            item = reader.queue.poll()
+            if item is None:
                 break
             if isinstance(item, log_reader.HandoverDone):
                 done = item
@@ -290,7 +289,7 @@ def main():
     settings = config.load_settings()
 
     log_path = session_log_path()
-    logger.open_log(log_path)
+    events = logger.open_log(log_path)
     logger.log("session_config", **settings.loggable())
     host = settings.host
     # Orders go over the market-data WebSocket once it's open; until then,
@@ -305,7 +304,7 @@ def main():
 
     # The reader follows the log file in its own thread and stops at session_end.
     # Started after open_log so the file it waits for is guaranteed to appear.
-    reader = Reader(log_path, loop.wakeup)
+    reader = Reader(log_path, loop.wakeup, source=events)
     reader.start()
 
     # Both connections open at the same time, each a state machine on the loop.

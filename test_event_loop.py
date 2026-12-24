@@ -7,7 +7,6 @@
 # Needs the openssl command (for the certificate). Usage: python3 test_event_loop.py
 import json
 import os
-import queue
 import socket
 import ssl
 import subprocess
@@ -27,6 +26,7 @@ import hl_http
 import hl_ws
 import logger
 import main
+import queues
 
 failures = 0
 
@@ -71,15 +71,15 @@ reason = loop.run(5, after_events=lambda: calls.append(1) or "stop")
 check("after_events: runs first and stops", reason == "stop" and calls == [1], (reason, calls))
 
 # 3. A put from another thread wakes a loop that would otherwise sleep 5 s.
-q = event_loop.NotifyingQueue(loop.wakeup)
+q = queues.ActionQueue(loop.wakeup)
 threading.Timer(0.1, q.put, args=("order",)).start()
 taken = []
 def take():
-    try:
-        taken.append(q.get_nowait())
-        return "got it"
-    except queue.Empty:
+    item = q.poll()
+    if item is None:
         return None
+    taken.append(item)
+    return "got it"
 reason, took = elapsed(lambda: loop.run(5, after_events=take))
 check("wake-up: item taken", reason == "got it" and taken == ["order"], (reason, taken))
 check("wake-up: within 50 ms of the put", took < 0.15, took)

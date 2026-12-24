@@ -12,12 +12,11 @@
 # session this check exists to catch.
 import contextlib
 import io
-import json
-import queue
 import sys
 
 import actions
 import log_reader
+import queues
 
 # Fields of an "action" line that say when the line was written, not what was
 # decided. Everything else is compared, so a field added to actions later is
@@ -34,14 +33,9 @@ INCIDENT_EVENTS = {
 
 
 def read_events(path):
-    """Every complete event in the log, in file order."""
-    events = []
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            if not line.endswith("\n"):
-                break  # a crash cut the last line short; log_reader skips it too
-            events.append(json.loads(line))
-    return events
+    """Every complete event in the log, in file order: the same reader the
+    state machine uses, so both see exactly the same events."""
+    return list(queues.read_events(path))
 
 
 def is_old_format(events):
@@ -71,16 +65,15 @@ def replayed_actions(path):
     """Every action the state machine decides when it reads the log again, in
     the same shape as logged_actions(). Uses the same follow_log as a live
     run, with a queue standing in for the network thread."""
-    q = queue.Queue()
+    q = queues.ActionQueue()
     # The state machine prints a line per book update; only the verdict matters here.
     with contextlib.redirect_stdout(io.StringIO()):
         log_reader.follow_log(path, follow=False, q=q)
 
     result = []
     while True:
-        try:
-            item = q.get_nowait()
-        except queue.Empty:
+        item = q.poll()
+        if item is None:
             break
         if isinstance(item, log_reader.HandoverDone):
             continue  # the shutdown marker, not an action

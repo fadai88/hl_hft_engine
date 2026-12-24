@@ -15,7 +15,6 @@
 import collections
 import heapq
 import itertools
-import queue
 import select
 import socket
 import threading
@@ -58,19 +57,6 @@ class Wakeup:
     def close(self):
         self._read_end.close()
         self._write_end.close()
-
-
-class NotifyingQueue(queue.Queue):
-    """A Queue whose put() also wakes the event loop, so the network thread
-    takes an action off it as soon as the reader thread decides it."""
-
-    def __init__(self, wakeup):
-        super().__init__()
-        self.wakeup = wakeup
-
-    def put(self, item, block=True, timeout=None):
-        super().put(item, block, timeout)
-        self.wakeup.notify()
 
 
 class Timer:

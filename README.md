@@ -65,6 +65,7 @@ matters (run after any change to `orders.py`):
 .venv/bin/python test_shutdown.py
 .venv/bin/python test_dead_mans_switch.py
 .venv/bin/python test_event_loop.py
+.venv/bin/python test_queues.py
 ```
 
 **Check** that a replay reaches the same actions the live run logged. Run it
@@ -93,10 +94,10 @@ if any log failed.
 ## How it fits together
 
 ```
-network thread (main.py)                       reader thread (log_reader.py)
-  TCP/TLS/HTTP/WS events ──► log file ──► follows the file ──► StateMachine.update
-          ▲                                                           │
-          └──────────── action queue ◄────── Place / Cancel ──────────┘
+network thread (main.py)                        reader thread (log_reader.py)
+  TCP/TLS/HTTP/WS events ──► EventQueue (the log) ──► read_events ──► StateMachine.update
+          ▲                                                                   │
+          └──────────────── ActionQueue ◄────────── Place / Cancel ───────────┘
 ```
 
 - **Only the network thread writes the log.** It logs every connection event
@@ -118,6 +119,13 @@ network thread (main.py)                       reader thread (log_reader.py)
   The same news can arrive twice and in either order: repeats change
   nothing, and nothing leaves a final state. The strategy decides from these
   states, never from what it merely asked for.
+- **Two queues** (`queues.py`) are all that crosses between the network
+  thread and the state machine. `EventQueue` is the session log: the
+  network thread appends every event, and `read_events` reads them back,
+  live (woken by each append, no polling) or in replay. `ActionQueue`
+  carries decisions back, and wakes the event loop on each one. Both are
+  stand-ins for a Chronicle Queue-style memory-mapped queue later (see the
+  TODO in `queues.py`).
 - **The reader thread** follows the log and feeds each event to the state
   machine. The state machine uses only the event's contents: never the clock,
   never anything random. That's what makes replay exact.
@@ -132,9 +140,8 @@ network thread (main.py)                       reader thread (log_reader.py)
     so it runs in a helper thread that hands its answer back to the loop.
     The HTTP and WebSocket connections open at the same time. Above each
     connection sits a protocol, `hl_ws.WsProtocol` or `hl_http.HttpProtocol`.
-  - **The action queue**: the reader thread writes to the wake-up pair
-    whenever it queues an action, so an action is sent as soon as it's
-    decided.
+  - **The action queue**: each `ActionQueue.put` writes to the wake-up
+    pair, so an action is sent as soon as it's decided.
   - **A timer event** is logged every second, so the state machine sees time
     pass even when nothing arrives: an order with no reply becomes `unknown`
     on time in a quiet market. Being logged, it replays like anything else.
@@ -195,13 +202,15 @@ network thread (main.py)                       reader thread (log_reader.py)
 | `hl_exchange.py` | `OrderSender`: nonce, post id, signing and sending of each action, or the reason it isn't sent. |
 | `hl_sign.py` | Builds exchange actions (order, cancel by cloid, schedule cancel) and signs them (msgpack, keccak, EIP-712). |
 | `test_hl_sign.py` | Checks `hl_sign` against the official SDK's signing test vectors. |
-| `event_loop.py` | The reactor: `epoll`, timers, the wake-up socket pair and the queue that uses it. |
+| `event_loop.py` | The reactor: `epoll`, timers and the wake-up socket pair. |
+| `queues.py` | The two queues between the threads: `EventQueue` (the log) with `read_events`, and `ActionQueue`. |
+| `test_queues.py` | Queue cases: round trip, live wake-ups, bursts, a writer in another process, a log cut short. |
 | `hl_conn.py` | One non-blocking TCP + TLS (`MemoryBIO`) connection: DNS, connect, handshake, send buffer, close_notify, every timeout, kernel receive timestamps. |
 | `hl_ws.py` | `WsProtocol`: WebSocket upgrade, messages, pings, both close handshakes, with `wsproto`. |
 | `hl_http.py` | `HttpProtocol`: one HTTP/1.1 request and response with `h11`, then close. |
 | `test_event_loop.py` | Reactor cases, and connections end to end against a local TLS server: upgrade, messages, pings, closes, HTTP, timeouts, refused and dropped connections. |
-| `logger.py` | Writes the session log: one JSON object per line, flushed immediately. |
-| `log_reader.py` | Follows a log file (live) or reads a finished one (replay) and feeds it to the state machine. |
+| `logger.py` | `log()`: builds each event (`ts`, `mono_ns`, `kernel_ts`) and appends it to the session's `EventQueue`. |
+| `log_reader.py` | Reads the log through `read_events` (live or replay), feeds the state machine, and puts its decisions on the `ActionQueue`. |
 | `state_machine.py` | The strategy. For now, a test rule: one BTC buy 10% below the best bid, cancelled after 10 book updates once the exchange reports it resting. |
 | `orders.py` | Order states, driven by logged events only. |
 | `test_orders.py` | Order-state cases: replies in either order, duplicates, rejections, failed cancels, fills, timeouts. |

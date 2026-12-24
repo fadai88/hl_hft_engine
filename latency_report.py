@@ -19,6 +19,8 @@ import glob
 import json
 import sys
 
+import queues
+
 MS = 1_000_000  # ns in one millisecond
 
 # Each metric: (name, what it measures). Printed in this order.
@@ -43,13 +45,8 @@ METRICS = [
 
 
 def read_events(path):
-    """Complete JSON lines only: a crash can leave the last one cut short."""
-    events = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            if line.endswith("\n"):
-                events.append(json.loads(line))
-    return events
+    """Complete events only: a crash can leave the last line cut short."""
+    return list(queues.read_events(path))
 
 
 def session_host(events):
