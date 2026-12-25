@@ -51,7 +51,7 @@ class OrderSender:
         asset = self.asset_index[action.coin]
         if isinstance(action, actions.Place):
             return hl_sign.order_action(asset, action.is_buy, action.price, action.size,
-                                        cloid=action.cloid)
+                                        cloid=action.cloid, tif="Alo" if action.post_only else "Gtc")
         if isinstance(action, actions.Cancel):
             return hl_sign.cancel_by_cloid_action(asset, action.cloid)
         raise TypeError(f"unknown action {type(action).__name__}")

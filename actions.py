@@ -8,6 +8,10 @@ class Place:
     price: Decimal
     size: Decimal
     cloid: str  # "0x" + 32 hex digits, the format Hyperliquid expects
+    # Post-only (Hyperliquid's "Alo", add liquidity only): the exchange
+    # rejects the order instead of letting it cross the book and pay the
+    # taker fee. Off for the test strategy's far-away order.
+    post_only: bool = False
 
 @dataclass(frozen=True)
 class Cancel:
@@ -22,4 +26,8 @@ def to_dict(action):
     logged ones, use this one function, so the two sides can't drift apart."""
     fields = {k: str(v) if isinstance(v, Decimal) else v
               for k, v in asdict(action).items()}
+    # Only logged when set, so actions logged before the field existed still
+    # compare equal in replay.
+    if fields.get("post_only") is False:
+        del fields["post_only"]
     return {"kind": type(action).__name__, **fields}

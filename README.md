@@ -33,6 +33,8 @@ Settings come from the environment, or from a `.env` file in this folder
 | `HL_API_PRIVATE_KEY` | the API wallet's key; empty means a dry run |
 | `HL_DRY_RUN` | `1` forces a dry run |
 | `HL_ALLOW_MAINNET` | `1` is required to send on mainnet, and means you accept the risk described under "Dead man's switch" |
+| `HL_STRATEGY` | `test` (default): one order far from the market, then cancelled. `mm`: market making (below); its orders can fill |
+| `HL_SESSION_SECONDS` | how long a session runs, in seconds (default 30) |
 
 Bad or unsafe settings stop the program before a session log is created.
 
@@ -68,6 +70,8 @@ matters (run after any change to `orders.py`):
 .venv/bin/python test_dead_mans_switch.py
 .venv/bin/python test_event_loop.py
 .venv/bin/python test_queues.py
+.venv/bin/python test_hl_rules.py
+.venv/bin/python test_strategy_mm.py
 ```
 
 **Check** that a replay reaches the same actions the live run logged. Run it
@@ -131,6 +135,28 @@ network thread (main.py)                        reader thread (log_reader.py)
   `meta`, and logs them as one `account_snapshot` event. The state machine
   starts from that, and so does replay. Open orders it didn't place block
   trading: cancel them by hand first.
+- **Market making** (`HL_STRATEGY=mm`, `strategy_mm.py`): one post-only
+  bid and one post-only ask on BTC, 0.0003 BTC each, 5 bps from the mid
+  with no inventory. Inventory is the startup position plus every fill
+  since. With x = |position| / 0.0009 BTC, the side that was filled moves
+  out by distance × x / (1 − x) and the other side in by distance × x; at
+  x = 1 the filled side stops quoting. A resting quote is only moved when
+  its target has moved more than 2 bps, and the new one goes out once the
+  cancel is confirmed. Prices and sizes are rounded to the exchange's tick
+  and lot (`hl_rules.py`, from `szDecimals`, logged as `market_rules`).
+  A position left at the end of a session stays open; the next session
+  reads it from the account snapshot and skews to unwind it.
+- **Hard limits** (`risk.py`), checked whatever the strategy wants:
+  - at most 0.0005 BTC and $30 per order (and at least the exchange's $10);
+  - a position of at most 0.0012 BTC, counting open orders as filled;
+  - at most 2 open orders;
+  - within 2% of the mid, and never crossing the book;
+  - at most 10 places in 10 s;
+  - no quotes on a book more than 5 s old (quotes are pulled).
+
+  **The kill switch** stops trading for the rest of the session (cancels
+  everything, places nothing): 3 rejections in a row, a position beyond
+  the cap, an order in an unknown state, or a cancel failing 3 times.
 - **Two queues** (`queues.py`) are all that crosses between the network
   thread and the state machine. `EventQueue` is the session log: the
   network thread appends every event, and `read_events` reads them back,
@@ -229,7 +255,12 @@ network thread (main.py)                        reader thread (log_reader.py)
 | `test_event_loop.py` | Reactor cases, and connections end to end against a local TLS server: upgrade, messages, pings, closes, HTTP, timeouts, refused and dropped connections. |
 | `logger.py` | `log()`: builds each event (`ts`, `mono_ns`, `kernel_ts`) and appends it to the session's `EventQueue`. |
 | `log_reader.py` | Reads the log through `read_events` (live or replay), feeds the state machine, and puts its decisions on the `ActionQueue`. |
-| `state_machine.py` | The strategy. For now, a test rule: one BTC buy 10% below the best bid, cancelled after 10 book updates once the exchange reports it resting. |
+| `state_machine.py` | Tracks the book, connection, orders and position from logged events, and runs the session's strategy: the test rule (one BTC buy 10% below the best bid, cancelled after 10 book updates) or market making. |
+| `strategy_mm.py` | Step 10's market maker: target quotes with inventory skew, requoting. |
+| `risk.py` | Hard limits on every Place, and the kill switch. |
+| `hl_rules.py` | Hyperliquid's perp price and size precision, and the $10 minimum. |
+| `test_hl_rules.py` | Rounding cases for BTC and coins with other precisions. |
+| `test_strategy_mm.py` | Skew, quotes, every limit, and the market maker in the state machine: requotes, fills, a stale book, the kill switch, a dry run. |
 | `orders.py` | Order states, driven by logged events only. |
 | `test_orders.py` | Order-state cases: replies in either order, duplicates, rejections, failed cancels, fills, timeouts. |
 | `test_shutdown.py` | Shutdown cases: which cancels are decided and when shutdown is complete. |

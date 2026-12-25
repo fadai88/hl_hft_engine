@@ -2,6 +2,8 @@ import json
 from decimal import Decimal, ROUND_DOWN
 import actions
 import orders
+import risk
+import strategy_mm
 
 # The connection id main.py gives the Hyperliquid WebSocket. When a second
 # venue is added (step 12), the state machine will need a map from connection
@@ -45,6 +47,9 @@ SHUTDOWN_EVENT = "shutdown_requested"
 # Logged at startup with the account's positions and open orders, as the
 # exchange reported them before this session did anything.
 SNAPSHOT_EVENT = "account_snapshot"
+# Logged at startup: each perp's szDecimals, which sets its price and size
+# precision (hl_rules).
+MARKET_RULES_EVENT = "market_rules"
 
 
 class StateMachine:
@@ -65,11 +70,32 @@ class StateMachine:
         self.positions = {}
         # Set when the strategy must not place anything, with the reason.
         self.trading_blocked = None
+        # From session_config: which strategy this session runs. Logs from
+        # before the setting existed ran the test strategy.
+        self.strategy = "test"
+        self.mm = None
+        self.sz_decimals = {}  # coin -> szDecimals, from market_rules
+        self.book_ns = None    # mono_ns of the last book update
+        self.risk = risk.Risk()
+        # Set by the kill switch, with the reason: from then on the state
+        # machine only cancels, as at shutdown, for the rest of the session.
+        self.halted = None
 
-    def _new_cloid(self):
+    def new_cloid(self):
         n = self.cloid_base | self.next_cloid
         self.next_cloid += 1
         return f"0x{n:032x}"
+
+    _new_cloid = new_cloid
+
+    def position(self, coin):
+        """Signed position: the startup snapshot's, plus every fill of this
+        session's orders since (as counted by OrderTracker)."""
+        position = self.positions.get(coin, Decimal(0))
+        for order in self.orders.orders.values():
+            if order.coin == coin and order.filled_size:
+                position += order.filled_size if order.is_buy else -order.filled_size
+        return position
 
     def update(self, event):
         """Apply one logged event. Returns the actions decided on it: a list,
@@ -84,18 +110,40 @@ class StateMachine:
             self.shutting_down = True
         elif kind == SNAPSHOT_EVENT:
             self._apply_snapshot(event)
+        elif kind == "session_config":
+            self.strategy = event.get("strategy") or "test"
+            if self.strategy == "mm":
+                self.mm = strategy_mm.MarketMaker()
+        elif kind == MARKET_RULES_EVENT:
+            self.sz_decimals = event.get("sz_decimals", {})
 
         payload = json.loads(event["payload"]) if kind == "ws_receive" else None
-        for cloid, old, new, why in self.orders.on_event(event, payload):
+        changes = self.orders.on_event(event, payload)
+        for cloid, old, new, why in changes:
             print(event["ts"], f"Order {cloid}: {old} -> {new} ({why})")
+            self.risk.on_transition(old, new)
+        if changes and self.strategy == "mm":
+            print(event["ts"], f"Position {strategy_mm.COIN}: {self.position(strategy_mm.COIN)}")
 
-        if self.shutting_down:
+        if self.shutting_down or self.halted:
             # Track the book and connection as usual below, but only so the
-            # state stays right: the only decisions now are shutdown cancels.
+            # state stays right: the only decisions now are cancels.
             self._track(event, kind, payload)
             return self._shutdown_cancels(event)
         decision = self._track(event, kind, payload)
+        if self.strategy == "mm":
+            return self._market_making(event)
         return [decision] if decision is not None else []
+
+    def _market_making(self, event):
+        if not self.ws_open or self.trading_blocked:
+            return []
+        reason = self.risk.kill_reason(self.position(strategy_mm.COIN), self.orders)
+        if reason is not None:
+            self.halted = reason
+            print(event["ts"], f"Kill switch: {reason}. Cancelling everything, placing nothing more")
+            return self._shutdown_cancels(event)
+        return self.mm.decide(self, event)
 
     def _track(self, event, kind, payload):
         """Update book and connection state; returns the strategy's decision."""
@@ -104,6 +152,7 @@ class StateMachine:
                 levels = payload["data"]["levels"]
                 self.best_bid = Decimal(levels[0][0]["px"]) if len(levels[0]) > 0 else None
                 self.best_ask = Decimal(levels[1][0]["px"]) if len(levels[1]) > 0 else None
+                self.book_ns = event.get("mono_ns")
                 if self.best_bid is not None and self.best_ask is not None:
                     mid_price = (self.best_bid + self.best_ask) / 2
                     print(event["ts"], f"Mid Price: {mid_price}")
@@ -111,7 +160,8 @@ class StateMachine:
                     # while shutting down or while the WebSocket isn't open:
                     # after a reconnect, the book would be stale until fresh
                     # messages arrive.
-                    if self.shutting_down or not self.ws_open or self.trading_blocked:
+                    if (self.shutting_down or not self.ws_open or self.trading_blocked
+                            or self.strategy != "test"):
                         return None
                     return self._test_strategy(event)
 

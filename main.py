@@ -24,9 +24,6 @@ PORT = 443
 WS_ID = "ws_1"
 # One HTTP connection per /info request (http_1, http_2, ...), all at once.
 
-# How long a session trades before shutting down by itself.
-SESSION_DURATION = 30  # seconds
-
 # A timer event is logged this often, so the state machine sees time pass even
 # when no message arrives (order reply timeouts, say). Being logged, it
 # replays exactly like any other event.
@@ -365,7 +362,11 @@ def main():
             responses[name] = json.loads(body.decode("utf-8"))
         # A perp's asset number is its position in the universe. (szDecimals,
         # also in there, will set price and size precision for other coins.)
-        sender.asset_index = {coin["name"]: i for i, coin in enumerate(responses["meta"]["universe"])}
+        universe = responses["meta"]["universe"]
+        sender.asset_index = {coin["name"]: i for i, coin in enumerate(universe)}
+        # Each perp's size precision, which also sets its price precision:
+        # the state machine rounds prices and sizes with it, so it's logged.
+        logger.log("market_rules", sz_decimals={coin["name"]: coin["szDecimals"] for coin in universe})
         if settings.account_address is not None:
             # What the account holds before this session does anything, as an
             # event: the state machine starts from it, and so does replay.
@@ -388,7 +389,8 @@ def main():
         # volume requirement, which only makes it unavailable.
         switch.arm()
 
-        reason = loop.run(SESSION_DURATION,
+        # How long it trades before shutting down by itself: HL_SESSION_SECONDS.
+        reason = loop.run(settings.session_seconds,
                           after_events=functools.partial(drain_actions, reader, sender, switch))
         logger.log("event_loop_stopped", reason=reason)
 

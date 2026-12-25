@@ -15,6 +15,14 @@ NETWORKS = {
     "mainnet": "api.hyperliquid.xyz",
 }
 
+# What the state machine runs. "test" places one far-away order and cancels it
+# (steps 5-9); "mm" quotes both sides with inventory skew (step 10). Logged in
+# session_config, and the state machine reads it from there, so a replay runs
+# the strategy its session ran.
+STRATEGIES = ("test", "mm")
+DEFAULT_SESSION_SECONDS = 30
+MAX_SESSION_SECONDS = 24 * 3600
+
 
 class ConfigError(Exception):
     """The settings are missing, malformed or unsafe: the session must not start."""
@@ -29,6 +37,8 @@ class Settings:
     dry_run_reason: Optional[str]   # why orders aren't sent, if they aren't
     api_wallet: object              # eth_account LocalAccount, or None in a dry run
     account_address: Optional[str]  # main account: the one whose orders we follow
+    strategy: str = "test"
+    session_seconds: int = DEFAULT_SESSION_SECONDS
 
     def loggable(self):
         """Everything safe to write to the log. The key is never part of it."""
@@ -39,6 +49,8 @@ class Settings:
             "dry_run_reason": self.dry_run_reason,
             "api_wallet_address": self.api_wallet.address if self.api_wallet else None,
             "account_address": self.account_address,
+            "strategy": self.strategy,
+            "session_seconds": self.session_seconds,
         }
 
 
@@ -88,6 +100,14 @@ def load_settings(env_path=".env"):
             # Never include the key, or the library's message about it, in an error.
             raise ConfigError("HL_API_PRIVATE_KEY is not a valid private key") from None
 
+    strategy = (get("HL_STRATEGY") or "test").lower()
+    if strategy not in STRATEGIES:
+        raise ConfigError(f"HL_STRATEGY must be one of {list(STRATEGIES)}, not {strategy!r}")
+    seconds_text = get("HL_SESSION_SECONDS") or str(DEFAULT_SESSION_SECONDS)
+    if not seconds_text.isdigit() or not 1 <= int(seconds_text) <= MAX_SESSION_SECONDS:
+        raise ConfigError(f"HL_SESSION_SECONDS must be a whole number from 1 to {MAX_SESSION_SECONDS}")
+    session_seconds = int(seconds_text)
+
     if get("HL_DRY_RUN") in ("1", "true", "yes"):
         dry_run_reason = "HL_DRY_RUN"
     elif api_wallet is None:
@@ -111,4 +131,5 @@ def load_settings(env_path=".env"):
     return Settings(network=network, host=NETWORKS[network], is_mainnet=is_mainnet,
                     dry_run=dry_run, dry_run_reason=dry_run_reason,
                     api_wallet=api_wallet if not dry_run else None,
-                    account_address=account_address)
+                    account_address=account_address, strategy=strategy,
+                    session_seconds=session_seconds)
