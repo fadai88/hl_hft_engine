@@ -72,6 +72,7 @@ matters (run after any change to `orders.py`):
 .venv/bin/python test_queues.py
 .venv/bin/python test_hl_rules.py
 .venv/bin/python test_strategy_mm.py
+.venv/bin/python test_reconcile.py
 ```
 
 **Check** that a replay reaches the same actions the live run logged. Run it
@@ -135,6 +136,26 @@ network thread (main.py)                        reader thread (log_reader.py)
   `meta`, and logs them as one `account_snapshot` event. The state machine
   starts from that, and so does replay. Open orders it didn't place block
   trading: cancel them by hand first.
+- **Decisions are three state machines in a row** (`state_machine.py`
+  wires them):
+
+  ```
+  logged event ──► 1. market_state   inputs and state: book, connection,
+                                     account, market rules, our orders
+                   2. quoter         desired quotes: per slot (coin + side),
+                                     an order wanted resting, or none
+                   3. reconcile      desired vs actual, pending states
+                                     included ──► Place / Cancel, via risk.py
+  ```
+
+  The quoter knows nothing about requests in flight; the reconciler knows
+  nothing about strategy. Per slot, the reconciler waits while a request
+  is in flight, leaves a resting (or unknown) order alone while it's
+  wanted within the quoter's tolerance, cancels it otherwise, and places a
+  new one only once the old one is final, so a slot never has two orders
+  out. Shutdown and the kill switch, above any strategy, mean "cancel
+  everything, place nothing". Both strategies run this way: the test
+  strategy is a quoter that wants its one far-away bid for 10 book updates.
 - **Market making** (`HL_STRATEGY=mm`, `strategy_mm.py`): one post-only
   bid and one post-only ask on BTC, 0.0003 BTC each, 5 bps from the mid
   with no inventory. Inventory is the startup position plus every fill
@@ -255,12 +276,16 @@ network thread (main.py)                        reader thread (log_reader.py)
 | `test_event_loop.py` | Reactor cases, and connections end to end against a local TLS server: upgrade, messages, pings, closes, HTTP, timeouts, refused and dropped connections. |
 | `logger.py` | `log()`: builds each event (`ts`, `mono_ns`, `kernel_ts`) and appends it to the session's `EventQueue`. |
 | `log_reader.py` | Reads the log through `read_events` (live or replay), feeds the state machine, and puts its decisions on the `ActionQueue`. |
-| `state_machine.py` | Tracks the book, connection, orders and position from logged events, and runs the session's strategy: the test rule (one BTC buy 10% below the best bid, cancelled after 10 book updates) or market making. |
-| `strategy_mm.py` | Step 10's market maker: target quotes with inventory skew, requoting. |
-| `risk.py` | Hard limits on every Place, and the kill switch. |
+| `state_machine.py` | Feeds each logged event through the three machines below; shutdown and the kill switch. |
+| `market_state.py` | Machine 1: the book, connection, account snapshot, market rules, our orders and the position, from logged events. Decides nothing. |
+| `quoting.py` | Machine 2: `Quote` and `Desired`, the test strategy's quoter, and a TODO list of quoting helpers. |
+| `strategy_mm.py` | Step 10's market maker as a quoter: target quotes with inventory skew. |
+| `reconcile.py` | Machine 3: desired vs actual, pending states included, to places and cancels; client order ids. |
+| `risk.py` | Hard limits on every Place (one set per strategy), and the kill switch. |
 | `hl_rules.py` | Hyperliquid's perp price and size precision, and the $10 minimum. |
 | `test_hl_rules.py` | Rounding cases for BTC and coins with other precisions. |
 | `test_strategy_mm.py` | Skew, quotes, every limit, and the market maker in the state machine: requotes, fills, a stale book, the kill switch, a dry run. |
+| `test_reconcile.py` | Each machine on its own: state tracking, the test quoter, and the reconciler in every order state. |
 | `orders.py` | Order states, driven by logged events only. |
 | `test_orders.py` | Order-state cases: replies in either order, duplicates, rejections, failed cancels, fills, timeouts. |
 | `test_shutdown.py` | Shutdown cases: which cancels are decided and when shutdown is complete. |

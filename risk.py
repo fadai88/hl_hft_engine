@@ -28,6 +28,14 @@ class Limits:
     max_cancel_attempts: int = 3
 
 
+# The test strategy's one order (quoting.TestQuoter): 0.001 BTC, 10% below
+# the bid so it can't fill, and not post-only. Same checks, wider bounds.
+# It doesn't trade the position, so a leftover one (from a market-making
+# session, say) is no reason to stop it; a large one still is.
+TEST_LIMITS = Limits(max_order_size=Decimal("0.001"), max_order_value=Decimal("100"),
+                     max_distance_from_mid=Decimal("0.11"), max_position=Decimal("0.01"))
+
+
 class Risk:
     def __init__(self, limits=Limits()):
         self.limits = limits

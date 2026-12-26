@@ -173,18 +173,18 @@ check("quiet: timer event alone cancels once unknown", kinds(d) == ["Cancel"], d
 s = Session()
 s.feed({"event": "account_snapshot", "positions": [{"coin": "BTC", "size": "-0.002", "entry_px": "47000"}],
         "open_orders": []})
-check("snapshot: position recorded", s.sm.positions == {"BTC": Decimal("-0.002")}, s.sm.positions)
+check("snapshot: position recorded", s.sm.state.positions == {"BTC": Decimal("-0.002")}, s.sm.state.positions)
 check("snapshot: no open orders, trading as usual", kinds(s.book()) == ["Place"])
 s = Session()
 s.feed({"event": "account_snapshot", "positions": [], "open_orders": [
     {"coin": "BTC", "oid": 1, "cloid": None, "is_buy": True, "price": "40000", "size": "0.001"}]})
-check("snapshot: open orders block trading", s.book() == [] and s.sm.trading_blocked, s.sm.trading_blocked)
+check("snapshot: open orders block trading", s.book() == [] and s.sm.state.trading_blocked, s.sm.state.trading_blocked)
 
 # 12. The WebSocket closing forgets the book: nothing may act on stale prices.
 s = Session()
 s.book()
 s.feed({"event": "tcp_closed_by_peer", "conn_id": "ws_1"})
-check("ws closed: book forgotten", s.sm.best_bid is None and s.sm.best_ask is None and not s.sm.ws_open)
+check("ws closed: book forgotten", s.sm.state.best_bid is None and s.sm.state.best_ask is None and not s.sm.state.ws_open)
 
 print("PASS: all shutdown cases" if failures == 0 else f"FAIL: {failures} cases")
 sys.exit(1 if failures else 0)

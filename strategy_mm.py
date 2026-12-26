@@ -7,20 +7,21 @@
 # distance * x. At x = 1 the filled side stops quoting altogether, and the
 # other side sits at the mid, to unwind.
 #
-# Everything is decided from the state machine's state, itself built only
-# from logged events, so replay quotes exactly the same.
-import dataclasses
+# This is only the quoting (state machine 2 of 3): what we want resting.
+# reconcile.py turns it into places and cancels, inside risk.py's limits.
+# Everything comes from market_state, itself built only from logged events,
+# so replay quotes exactly the same.
 from decimal import Decimal
 
-import actions
 import hl_rules
-import orders
+import quoting
 
 COIN = "BTC"
 QUOTE_SIZE = Decimal("0.0003")      # BTC per quote, about $15
 MAX_INVENTORY = Decimal("0.0009")   # BTC either way, about $45
 DISTANCE_BPS = Decimal("5")         # from the mid with no inventory
 REQUOTE_BPS = Decimal("2")          # move a resting quote only if the target moved more
+MAX_BOOK_AGE_NS = 5_000_000_000     # no quotes on an older book: pull them
 BPS = Decimal("10000")
 
 
@@ -58,60 +59,21 @@ def target_quotes(mid, best_bid, best_ask, position, sz_decimals):
     return targets
 
 
-class MarketMaker:
-    def __init__(self):
-        self.quotes = {True: None, False: None}  # side -> cloid of our current quote
-        self.last_refusal = None                 # printed once, not on every event
+class MarketMakerQuoter:
+    """Step 10's market maker as a quoter (quoting.py): a bid and an ask
+    slot, at the skewed targets, or empty when the book is missing or
+    stale (so resting quotes get pulled)."""
+    coin = COIN
 
-    def decide(self, sm, event):
-        """The actions to take on this event: a list."""
-        now_ns = event.get("mono_ns")
-        tracker = sm.orders
-        sz_decimals = sm.sz_decimals.get(COIN)
-        book_ok = (sm.best_bid is not None and sm.best_ask is not None and sz_decimals is not None
-                   and now_ns is not None and sm.book_ns is not None
-                   and now_ns - sm.book_ns <= sm.risk.limits.max_book_age_ns)
-        position = sm.position(COIN)
-        if book_ok:
-            mid = (sm.best_bid + sm.best_ask) / 2
-            targets = target_quotes(mid, sm.best_bid, sm.best_ask, position, sz_decimals)
-        else:
-            mid = None
-            targets = {True: None, False: None}  # no book, or a stale one: pull the quotes
-
-        decisions = []
-        for is_buy in (True, False):
-            cloid = self.quotes[is_buy]
-            order = tracker.orders.get(cloid) if cloid is not None else None
-            target = targets[is_buy]
-            if order is not None and order.state not in orders.FINAL:
-                # A quote is out there (or may be). Only a resting one can be
-                # moved; anything in flight waits for its answer.
-                if order.state != orders.RESTING:
-                    continue
-                if target is None or abs(target[0] - order.price) > mid * REQUOTE_BPS / BPS:
-                    tracker.cancel_requested(order.cloid, now_ns)
-                    decisions.append(actions.Cancel(COIN, order.cloid))
-                continue
-            if target is None:
-                continue
-            price, size = target
-            # The cloid is only taken once the order passes: refused ones use none.
-            candidate = actions.Place(coin=COIN, is_buy=is_buy, price=price, size=size,
-                                      cloid="", post_only=True)
-            refusal = sm.risk.check_place(candidate, now_ns=now_ns, mid=mid, best_bid=sm.best_bid,
-                                          best_ask=sm.best_ask, book_ns=sm.book_ns,
-                                          position=position, tracker=tracker)
-            if refusal is not None:
-                if refusal != self.last_refusal:
-                    print(event["ts"], f"Risk: not placing {'bid' if is_buy else 'ask'} "
-                                       f"{size} @ {price}: {refusal}")
-                    self.last_refusal = refusal
-                continue
-            self.last_refusal = None
-            place = dataclasses.replace(candidate, cloid=sm.new_cloid())
-            sm.risk.placed(now_ns)
-            tracker.place_requested(place, now_ns)
-            self.quotes[is_buy] = place.cloid
-            decisions.append(place)
-        return decisions
+    def desired(self, state):
+        sz_decimals = state.sz_decimals.get(COIN)
+        mid = state.mid()
+        age = state.book_age_ns()
+        bid_slot, ask_slot = quoting.slot(COIN, True), quoting.slot(COIN, False)
+        if mid is None or sz_decimals is None or age is None or age > MAX_BOOK_AGE_NS:
+            return quoting.Desired({bid_slot: None, ask_slot: None})
+        targets = target_quotes(mid, state.best_bid, state.best_ask, state.position(COIN), sz_decimals)
+        quotes = {s: None if targets[is_buy] is None
+                  else quoting.Quote(COIN, is_buy, *targets[is_buy], post_only=True)
+                  for s, is_buy in ((bid_slot, True), (ask_slot, False))}
+        return quoting.Desired(quotes, tolerance=mid * REQUOTE_BPS / BPS)

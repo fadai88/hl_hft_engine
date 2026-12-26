@@ -1,0 +1,115 @@
+# State machine 3 of 3 (step 11): from desired to actions. It compares what
+# the quoter wants (quoting.Desired) with what is actually out there, as
+# OrderTracker sees it, pending states included, and decides the places and
+# cancels that close the gap. Every Place goes through risk.py first.
+#
+# Per slot, with `order` the slot's current order:
+#
+#   order in flight (place or cancel requested) -> wait for the answer
+#   order resting or unknown, wanted as it is   -> leave it
+#   order resting or unknown, not wanted, or wanted at a price further
+#     than the tolerance                        -> cancel it (up to
+#                                                  MAX_CANCEL_ATTEMPTS)
+#   no order, or a final one, and a quote wanted -> place it, if risk agrees
+#
+# A slot gets a new order only once its old one is final, so a slot never
+# has two orders on the exchange: a requote is a cancel, then a place on the
+# event that confirms the cancel.
+import dataclasses
+
+import actions
+import orders
+
+# A failed cancel is retried on a later event, up to this many in total.
+MAX_CANCEL_ATTEMPTS = 3
+
+CANCELLABLE = (orders.RESTING, orders.UNKNOWN)
+
+
+class CloidSource:
+    """Client order ids must be unique across sessions and identical in
+    replay, so they come from the log, never from the clock or random: top
+    64 bits = ts of the session's first event, bottom 64 = a counter."""
+
+    def __init__(self):
+        self.base = None
+        self.next = 1
+
+    def start(self, first_ts):
+        if self.base is None:
+            self.base = first_ts << 64
+
+    def new(self):
+        n = self.base | self.next
+        self.next += 1
+        return f"0x{n:032x}"
+
+
+class Reconciler:
+    def __init__(self, risk, cloids):
+        self.risk = risk
+        self.cloids = cloids
+        self.slots = {}           # slot -> cloid of its current order
+        self.last_refusal = None  # printed once, not on every event
+
+    def reconcile(self, desired, state, event):
+        """The actions that move what's out there towards `desired`."""
+        tracker = state.orders
+        now_ns = state.now_ns
+        # Slots with an order but no entry in desired count as wanting nothing.
+        wanted = dict(desired.quotes)
+        for key in self.slots:
+            wanted.setdefault(key, None)
+
+        decisions = []
+        for key, quote in wanted.items():
+            cloid = self.slots.get(key)
+            order = tracker.orders.get(cloid) if cloid is not None else None
+            if order is not None and order.state not in orders.FINAL:
+                if order.state not in CANCELLABLE:
+                    continue  # a request is in flight: wait for its answer
+                if quote is not None and abs(quote.price - order.price) <= desired.tolerance:
+                    continue
+                if order.cancel_attempts >= MAX_CANCEL_ATTEMPTS:
+                    continue  # given up; the kill switch hears of it (risk.kill_reason)
+                tracker.cancel_requested(order.cloid, now_ns)
+                decisions.append(actions.Cancel(order.coin, order.cloid))
+                continue
+            if quote is None:
+                continue
+            place = self._place(key, quote, state, event)
+            if place is not None:
+                decisions.append(place)
+        return decisions
+
+    def _place(self, key, quote, state, event):
+        # The cloid is only taken once the order passes: refused ones use none.
+        candidate = actions.Place(coin=quote.coin, is_buy=quote.is_buy, price=quote.price,
+                                  size=quote.size, cloid="", post_only=quote.post_only)
+        refusal = self.risk.check_place(candidate, now_ns=state.now_ns, mid=state.mid(),
+                                        best_bid=state.best_bid, best_ask=state.best_ask,
+                                        book_ns=state.book_ns, position=state.position(quote.coin),
+                                        tracker=state.orders)
+        if refusal is not None:
+            if refusal != self.last_refusal:
+                print(event["ts"], f"Risk: not placing {'bid' if quote.is_buy else 'ask'} "
+                                   f"{quote.size} @ {quote.price}: {refusal}")
+                self.last_refusal = refusal
+            return None
+        self.last_refusal = None
+        place = dataclasses.replace(candidate, cloid=self.cloids.new())
+        self.risk.placed(state.now_ns)
+        state.orders.place_requested(place, state.now_ns)
+        self.slots[key] = place.cloid
+        return place
+
+    def cancel_all(self, state):
+        """Cancel every order the exchange may still hold (shutdown, kill
+        switch). Orders with a request in flight are left until its answer
+        arrives (or they time out into unknown), then cancelled."""
+        cancels = []
+        for order in state.orders.open_orders():
+            if order.state in CANCELLABLE and order.cancel_attempts < MAX_CANCEL_ATTEMPTS:
+                state.orders.cancel_requested(order.cloid, state.now_ns)
+                cancels.append(actions.Cancel(order.coin, order.cloid))
+        return cancels

@@ -194,7 +194,7 @@ bid, ask = requoted
 # 3. The bid fills: long 0.0003 (x = 1/3), so the bid backs off and the ask
 #    comes in, on the next requote.
 after_fill = s.fill(bid, "0.0003", tid=1)  # decided on the fill itself
-check("sm: position from the fill", s.sm.position("BTC") == D("0.0003"), s.sm.position("BTC"))
+check("sm: position from the fill", s.sm.state.position("BTC") == D("0.0003"), s.sm.state.position("BTC"))
 # The bid is filled (final): a new one goes out at 7.5 bps; the resting ask
 # targets 3.33 bps now, 1.67 bps from where it rests: under 2 bps, left alone.
 check("sm: new bid backs off to 1.5x the distance", by_kind(after_fill) == [("Place", True)]
