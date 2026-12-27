@@ -77,11 +77,7 @@ class MarketState:
     def position(self, coin):
         """Signed position: the startup snapshot's, plus every fill of this
         session's orders since (as counted by OrderTracker)."""
-        position = self.positions.get(coin, Decimal(0))
-        for order in self.orders.orders.values():
-            if order.coin == coin and order.filled_size:
-                position += order.filled_size if order.is_buy else -order.filled_size
-        return position
+        return self.positions.get(coin, Decimal(0)) + self.orders.filled_position.get(coin, Decimal(0))
 
     def update(self, event):
         """Apply one logged event (not our own "action" echoes: the caller

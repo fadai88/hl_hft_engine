@@ -181,6 +181,30 @@ for state in (orders.FILLED, orders.REJECTED, orders.NOT_SENT):
     check(f"reconcile: {state}, nothing wanted: nothing", f.run({BTC_BID: None}) == [])
 
 f = Fixture()
+order = f.put(BTC_BID, orders.RESTING)
+order.fills_size = D("0.0001")  # partly filled: 0.0002 left
+check("reconcile: remaining size within the wanted size: left alone",
+      f.run({BTC_BID: quoting.Quote("BTC", True, D("49285"), D("0.0002"), True)}) == [])
+check("reconcile: more left than now wanted: cancelled", kinds(
+    f.run({BTC_BID: quoting.Quote("BTC", True, D("49285"), D("0.00015"), True)})) == ["Cancel"])
+
+for failed in reconcile.FAILED_PLACE:
+    f = Fixture()
+    order = f.put(BTC_BID, orders.PLACE_REQUESTED)
+    order.state = failed
+    f.rec.on_changes([(order.cloid, orders.PLACE_REQUESTED, failed, "")], 100 * S)
+    check(f"reconcile: {failed}: no re-place on the same book", f.run({BTC_BID: bid()}) == [])
+    quiet(f.state.update, {"ts": 3, "mono_ns": 100 * S + 1, "event": "timer", "n": 1})
+    check(f"reconcile: {failed}: nor once time passes without a book", f.run({BTC_BID: bid()}) == [])
+    quiet(f.state.update, book_event(mono=100 * S + 2))
+    check(f"reconcile: {failed}: re-placed once a newer book arrives", kinds(f.run({BTC_BID: bid()})) == ["Place"])
+f = Fixture()
+order = f.put(BTC_BID, orders.CANCEL_REQUESTED)
+order.state = orders.CANCELLED
+f.rec.on_changes([(order.cloid, orders.CANCEL_REQUESTED, orders.CANCELLED, "")], 100 * S)
+check("reconcile: after a cancel (a requote), the new quote goes out at once", kinds(f.run({BTC_BID: bid()})) == ["Place"])
+
+f = Fixture()
 before = f.rec.cloids.next
 out = f.run({BTC_BID: bid("49311")})  # at the ask: risk says it would cross
 check("reconcile: risk refuses: no place, slot still empty, no cloid used",

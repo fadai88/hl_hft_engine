@@ -7,10 +7,19 @@
 #
 #   order in flight (place or cancel requested) -> wait for the answer
 #   order resting or unknown, wanted as it is   -> leave it
-#   order resting or unknown, not wanted, or wanted at a price further
-#     than the tolerance                        -> cancel it (up to
+#   order resting or unknown, not wanted, wanted at a price further than
+#     the tolerance, or with more left than the
+#     size now wanted                            -> cancel it (up to
 #                                                  MAX_CANCEL_ATTEMPTS)
 #   no order, or a final one, and a quote wanted -> place it, if risk agrees
+#
+# After a place is rejected (post-only would have crossed, say) or not sent,
+# the slot waits for a book update newer than that news before placing
+# again: the book it was priced on is the one that just failed, and the
+# exchange's book has moved on. Without this it re-places at once, on the
+# same stale book, and can be rejected again (and again: 3 in a row trip the
+# kill switch). In a dry run, where every place is "not sent", it also
+# keeps the slot from re-placing on every event.
 #
 # A slot gets a new order only once its old one is final, so a slot never
 # has two orders on the exchange: a requote is a cancel, then a place on the
@@ -24,6 +33,8 @@ import orders
 MAX_CANCEL_ATTEMPTS = 3
 
 CANCELLABLE = (orders.RESTING, orders.UNKNOWN)
+# A place that ended like this makes its slot wait for a newer book.
+FAILED_PLACE = (orders.REJECTED, orders.NOT_SENT)
 
 
 class CloidSource:
@@ -51,6 +62,14 @@ class Reconciler:
         self.cloids = cloids
         self.slots = {}           # slot -> cloid of its current order
         self.last_refusal = None  # printed once, not on every event
+        self.wait_for_book = {}   # slot -> mono_ns of a failed place: wait for a newer book
+
+    def on_changes(self, changes, now_ns):
+        """Order state changes the latest event caused (MarketState.update)."""
+        current = {cloid: key for key, cloid in self.slots.items()}
+        for cloid, _old, new, _why in changes:
+            if new in FAILED_PLACE and cloid in current:
+                self.wait_for_book[current[cloid]] = now_ns
 
     def reconcile(self, desired, state, event):
         """The actions that move what's out there towards `desired`."""
@@ -68,7 +87,8 @@ class Reconciler:
             if order is not None and order.state not in orders.FINAL:
                 if order.state not in CANCELLABLE:
                     continue  # a request is in flight: wait for its answer
-                if quote is not None and abs(quote.price - order.price) <= desired.tolerance:
+                if (quote is not None and abs(quote.price - order.price) <= desired.tolerance
+                        and order.size - order.filled_size <= quote.size):
                     continue
                 if order.cancel_attempts >= MAX_CANCEL_ATTEMPTS:
                     continue  # given up; the kill switch hears of it (risk.kill_reason)
@@ -77,6 +97,11 @@ class Reconciler:
                 continue
             if quote is None:
                 continue
+            failed_at = self.wait_for_book.get(key)
+            if failed_at is not None:
+                if state.book_ns is None or state.book_ns <= failed_at:
+                    continue  # still the book the failed place was priced on
+                del self.wait_for_book[key]
             place = self._place(key, quote, state, event)
             if place is not None:
                 decisions.append(place)

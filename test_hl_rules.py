@@ -40,7 +40,7 @@ check("invalid price recognised", hl_rules.is_valid_price(D("49310.5"), 5), Fals
 # Sizes: down to the lot.
 check("BTC size to 5 decimals, down", hl_rules.round_size(D("0.000349"), 5), D("0.00034"))
 check("size already on the lot", hl_rules.round_size(D("0.0003"), 5), D("0.00030"))
-for bad in (D("0"), D("-1")):
+for bad in (D("0"), D("-1"), D("0.0000001")):  # the last rounds down to 0
     try:
         hl_rules.bid_price(bad, 5)
         check(f"{bad} rejected", "accepted", "ValueError")

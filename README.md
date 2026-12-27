@@ -130,7 +130,10 @@ network thread (main.py)                        reader thread (log_reader.py)
   the exchange reports (a "filled" reply or update) is kept apart and never
   added to them: the filled size is whichever is further along. A fill that
   arrives before its order's id is known waits until the reply or update
-  that gives the id.
+  that gives the id. An `orderUpdates` message also counts as a report:
+  `origSz` − `sz` is how much has filled, so a partial fill shows before its
+  `userFills`. The tracker keeps the position and the set of open orders as
+  running totals, so a long session doesn't rescan every order per event.
 - **At startup**, with an account set, the session asks `/info` for its
   positions (`clearinghouseState`) and open orders (`openOrders`), alongside
   `meta`, and logs them as one `account_snapshot` event. The state machine
@@ -151,9 +154,11 @@ network thread (main.py)                        reader thread (log_reader.py)
   The quoter knows nothing about requests in flight; the reconciler knows
   nothing about strategy. Per slot, the reconciler waits while a request
   is in flight, leaves a resting (or unknown) order alone while it's
-  wanted within the quoter's tolerance, cancels it otherwise, and places a
-  new one only once the old one is final, so a slot never has two orders
-  out. Shutdown and the kill switch, above any strategy, mean "cancel
+  wanted within the quoter's tolerance (and has no more left than the size
+  now wanted), cancels it otherwise, and places a new one only once the old
+  one is final, so a slot never has two orders out. After a rejected or
+  unsent place, the slot waits for a newer book before placing again: the
+  book it priced on is the one that just failed. Shutdown and the kill switch, above any strategy, mean "cancel
   everything, place nothing". Both strategies run this way: the test
   strategy is a quoter that wants its one far-away bid for 10 book updates.
 - **Market making** (`HL_STRATEGY=mm`, `strategy_mm.py`): one post-only

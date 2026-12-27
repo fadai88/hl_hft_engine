@@ -218,18 +218,34 @@ check("sm: book over 5 s old: both quotes cancelled", by_kind(pulled) == [("Canc
       pulled)
 
 # 6. Three post-only rejections in a row trip the kill switch: nothing more is
-#    placed for the rest of the session.
+#    placed for the rest of the session. A rejected side waits for a newer
+#    book before trying again, so each try is on a fresh book.
 s = Session()
 pending = s.book()
-rejected = 0
-while pending and rejected < 3:
-    s.send(pending)
-    place = pending.pop(0)
-    rejected += 1
-    pending += s.reject(place)  # the strategy tries again on the reply itself
+s.send(pending)
+bid_q = pending[0]
+check("sm: rejected side not re-placed on the rejection itself", s.reject(bid_q) == [])
+check("sm: ...nor on a non-book event", s.timer(S // 10) == [])
+retry = s.book()
+check("sm: re-placed on the next book update", by_kind(retry) == [("Place", True)], retry)
+s.send(retry)
+s.reject(retry[0])
+retry = s.book()
+s.send(retry)
+s.reject(retry[0])
 check("sm: kill switch after 3 rejections", s.sm.halted is not None and "rejections" in s.sm.halted, s.sm.halted)
 after = s.book()
 check("sm: halted: no new places", all(isinstance(a, actions.Cancel) for a in after), after)
+
+# 6b. Near the maximum the skewed bid would be far below the mid (and, with
+#     bigger limits, below zero): no bid, never an exception.
+saved = mm.MAX_INVENTORY
+mm.MAX_INVENTORY = D("0.1")
+try:
+    t = mm.target_quotes(MID, BID, ASK, D("0.09999"), 5)
+    check("bid distance past the mid: no bid, no crash", t[True] is None and t[False] is not None, t)
+finally:
+    mm.MAX_INVENTORY = saved
 
 # 7. Dry run: places are logged as not sent, so the strategy tries again,
 #    and the rate limit caps it at 10 per 10 s.
@@ -239,6 +255,7 @@ for _ in range(40):  # 20 s of book updates
     for a in s.book():
         places += 1
         s.feed({"event": "action_not_sent", "kind": "Place", "cloid": a.cloid, "reason": "dry_run"}, dt=0)
+check("sm: dry run: one place per side per book update, at most", places <= 2 * 40, places)
 check("sm: dry run capped by the rate limit (at most 10 per 10 s)", places <= 22, places)
 
 # 8. The test strategy still runs when the log says so (or says nothing).

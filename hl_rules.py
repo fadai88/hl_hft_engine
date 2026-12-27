@@ -32,7 +32,11 @@ def round_price(price, sz_decimals, rounding):
     rounded = price.quantize(Decimal(1).scaleb(-decimals), rounding=rounding)
     # Rounding up can add a digit (9.99995 -> 10.0000): check again.
     decimals = _price_decimals(rounded, sz_decimals)
-    return rounded.quantize(Decimal(1).scaleb(-decimals), rounding=rounding)
+    rounded = rounded.quantize(Decimal(1).scaleb(-decimals), rounding=rounding)
+    if rounded <= 0:
+        # Below the smallest tick, rounded down: no price can be sent.
+        raise ValueError(f"price {price} rounds to {rounded}")
+    return rounded
 
 
 def bid_price(price, sz_decimals):

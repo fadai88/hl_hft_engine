@@ -44,18 +44,23 @@ def target_quotes(mid, best_bid, best_ask, position, sz_decimals):
     bid_distance, ask_distance = skewed_distances(distance, position, MAX_INVENTORY)
     targets = {True: None, False: None}
     if bid_distance is not None:
-        price = hl_rules.bid_price(mid - bid_distance, sz_decimals)
-        # Post-only: never at or through the ask, or the exchange rejects it.
-        price = min(price, best_ask - hl_rules.tick(best_ask, sz_decimals))
         size = hl_rules.round_size(min(QUOTE_SIZE, MAX_INVENTORY - position), sz_decimals)
-        if size > 0 and price * size >= hl_rules.MIN_ORDER_VALUE:
-            targets[True] = (price, size)
+        raw = mid - bid_distance
+        # Near the maximum, the skew can push the bid to (or past) zero: no
+        # bid then. hl_rules would refuse the price, and the reader with it.
+        if size > 0 and raw >= hl_rules.tick(raw.copy_abs(), sz_decimals):
+            price = hl_rules.bid_price(raw, sz_decimals)
+            # Post-only: never at or through the ask, or the exchange rejects it.
+            price = min(price, best_ask - hl_rules.tick(best_ask, sz_decimals))
+            if price > 0 and price * size >= hl_rules.MIN_ORDER_VALUE:
+                targets[True] = (price, size)
     if ask_distance is not None:
-        price = hl_rules.ask_price(mid + ask_distance, sz_decimals)
-        price = max(price, best_bid + hl_rules.tick(best_bid, sz_decimals))
         size = hl_rules.round_size(min(QUOTE_SIZE, MAX_INVENTORY + position), sz_decimals)
-        if size > 0 and price * size >= hl_rules.MIN_ORDER_VALUE:
-            targets[False] = (price, size)
+        if size > 0:
+            price = hl_rules.ask_price(mid + ask_distance, sz_decimals)
+            price = max(price, best_bid + hl_rules.tick(best_bid, sz_decimals))
+            if price * size >= hl_rules.MIN_ORDER_VALUE:
+                targets[False] = (price, size)
     return targets
 
 

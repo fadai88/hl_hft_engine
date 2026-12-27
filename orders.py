@@ -58,6 +58,7 @@ class Order:
     # an orderUpdates "filled"). filled_size is whichever is further along.
     fills_size: Decimal = Decimal(0)
     reported_filled: Decimal = Decimal(0)
+    counted_filled: Decimal = Decimal(0)     # how much of filled_size is in the tracker's position
     cancel_attempts: int = 0
     state_before_cancel: Optional[str] = None
     last_error: Optional[str] = None
@@ -77,12 +78,18 @@ class OrderTracker:
         # reply or update that tells us our order's oid. Applied once it does;
         # fills of orders that aren't ours (placed by hand, say) stay here.
         self.unmatched_fills = {}  # oid -> [fill, ...]
+        # Kept up to date as orders change, so nothing has to scan every
+        # order of a long session on every event:
+        self.open = {}             # cloid -> Order, the ones not final yet, in place order
+        self.filled_position = {}  # coin -> signed size filled by this session's orders
 
     # --- our own requests (called by the strategy when it decides) ---
 
     def place_requested(self, place, mono_ns):
-        self.orders[place.cloid] = Order(place.cloid, place.coin, place.is_buy, place.price,
-                                         place.size, requested_mono_ns=mono_ns)
+        order = Order(place.cloid, place.coin, place.is_buy, place.price, place.size,
+                      requested_mono_ns=mono_ns)
+        self.orders[place.cloid] = order
+        self.open[place.cloid] = order
 
     def cancel_requested(self, cloid, mono_ns):
         order = self.orders[cloid]
@@ -92,8 +99,21 @@ class OrderTracker:
         order.cancel_attempts += 1
 
     def open_orders(self):
-        """Orders that may still be live on the exchange."""
-        return [o for o in self.orders.values() if o.state not in FINAL]
+        """Orders that may still be live on the exchange, in the order they
+        were placed. Final ones are dropped from the open set here, whatever
+        made them final: nothing leaves a final state, so they never return."""
+        for cloid in [c for c, o in self.open.items() if o.state in FINAL]:
+            del self.open[cloid]
+        return list(self.open.values())
+
+    def _count_fills(self, order):
+        """Bring the position up to date with order.filled_size, which only
+        grows; call it wherever fills_size or reported_filled may have."""
+        delta = order.filled_size - order.counted_filled
+        if delta:
+            signed = delta if order.is_buy else -delta
+            self.filled_position[order.coin] = self.filled_position.get(order.coin, Decimal(0)) + signed
+            order.counted_filled = order.filled_size
 
     # --- everything else comes from the log ---
 
@@ -185,6 +205,7 @@ class OrderTracker:
             elif "filled" in status:
                 self._set_oid(order, status["filled"].get("oid"), changes)
                 order.reported_filled = max(order.reported_filled, Decimal(status["filled"]["totalSz"]))
+                self._count_fills(order)
                 self._move(order, FILLED, "post reply: filled", changes)
             elif "error" in status:
                 order.last_error = status["error"]
@@ -204,10 +225,17 @@ class OrderTracker:
             self._set_oid(order, info.get("oid"), changes)
             status = update.get("status", "")
             why = f"orderUpdates: {status}"
+            # origSz - sz (what's left) is how much has filled: it counts a
+            # partial fill even if this arrives before its userFills.
+            if info.get("origSz") is not None and info.get("sz") is not None:
+                filled = Decimal(info["origSz"]) - Decimal(info["sz"])
+                order.reported_filled = max(order.reported_filled, min(filled, order.size))
+                self._count_fills(order)
             if status == "open":
                 self._move(order, RESTING, why, changes)
             elif status == "filled":
                 order.reported_filled = order.size  # "filled" means all of it
+                self._count_fills(order)
                 self._move(order, FILLED, why, changes)
             elif "cancel" in status.lower():
                 # canceled, and the exchange's own cancels: scheduledCancel
@@ -242,13 +270,14 @@ class OrderTracker:
             return  # already counted
         order.fill_ids.add(fill.get("tid"))
         order.fills_size += Decimal(fill["sz"])
+        self._count_fills(order)
         if order.fills_size >= order.size:
             self._move(order, FILLED, "userFills: fully filled", changes)
 
     def _timeouts(self, mono_ns, changes):
         if mono_ns is None:
             return  # logs from before mono_ns existed
-        for order in self.orders.values():
+        for order in self.open_orders():
             if (order.state in REQUESTED and order.requested_mono_ns is not None
                     and mono_ns - order.requested_mono_ns > REPLY_TIMEOUT_NS):
                 old = order.state

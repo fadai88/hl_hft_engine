@@ -49,9 +49,9 @@ def cancel_error(post_id, text):
     return post_reply(post_id, {"status": "ok", "response": {"type": "cancel", "data": {"statuses": [{"error": text}]}}})
 
 
-def update(status, cloid=CLOID):
+def update(status, cloid=CLOID, remaining="0.001"):
     return ws({"channel": "orderUpdates", "data": [{"order": {
-        "coin": "BTC", "side": "B", "limitPx": "38737.0", "sz": "0.001", "oid": OID,
+        "coin": "BTC", "side": "B", "limitPx": "38737.0", "sz": remaining, "oid": OID,
         "timestamp": 1, "origSz": "0.001", "cloid": cloid}, "status": status, "statusTimestamp": 1}]})
 
 
@@ -165,6 +165,41 @@ run("late reply moves unknown on", [PLACE, sent(1, "Place"), tick(11_000_000_000
 run("cancel with no reply: unknown", [PLACE, sent(1, "Place"), resting(1), CANCEL, sent(2, "Cancel"),
     tick(10_000_000_001)], R.UNKNOWN)
 run("old logs without mono_ns never time out", [PLACE, sent(1, "Place"), tick(None)], R.PLACE_REQUESTED)
+
+# Partial fills seen in orderUpdates (origSz - sz), before or after userFills.
+run("orderUpdates open with 0.0004 left: 0.0006 filled", [PLACE, sent(1, "Place"), resting(1),
+    update("open", remaining="0.0004")], R.RESTING, "0.0006")
+run("...then its userFills: not counted twice", [PLACE, sent(1, "Place"), resting(1),
+    update("open", remaining="0.0004"), fills("0.0006")], R.RESTING, "0.0006")
+run("userFills first, then the update: not counted twice", [PLACE, sent(1, "Place"), resting(1),
+    fills("0.0006"), update("open", remaining="0.0004")], R.RESTING, "0.0006")
+run("cancelled after a partial fill keeps the fill", [PLACE, sent(1, "Place"), resting(1),
+    update("canceled", remaining="0.0007")], R.CANCELLED, "0.0003")
+
+
+# The running totals: position and the open set, against a full scan.
+def scan_position(tracker, coin):
+    return sum((o.filled_size if o.is_buy else -o.filled_size)
+               for o in tracker.orders.values() if o.coin == coin)
+
+
+tracker = orders.OrderTracker()
+buy = actions.Place("BTC", True, Decimal("38737"), Decimal("0.001"), CLOID)
+sell = actions.Place("BTC", False, Decimal("38800"), Decimal("0.001"), "0x" + "0" * 31 + "2")
+tracker.place_requested(buy, 0)
+tracker.place_requested(sell, 0)
+tracker.on_event(sent(1, "Place"))
+tracker.on_event({"event": "order_sent", "kind": "Place", "cloid": sell.cloid, "post_id": 2, "nonce": 1})
+for e in (resting(1), fills("0.0004"), update("open", remaining="0.0003"), fills("0.0004", "0.0003", tids=[1, 2])):
+    tracker.on_event(e, json.loads(e["payload"]))
+check = tracker.filled_position.get("BTC") == scan_position(tracker, "BTC") == Decimal("0.0007")
+print(f"{'ok  ' if check else 'FAIL'}  running position matches a full scan: {tracker.filled_position}")
+failures += 0 if check else 1
+open_now = [o.cloid for o in tracker.open_orders()]
+tracker.orders[CLOID].state = R.CANCELLED  # however an order becomes final
+check = [o.cloid for o in tracker.open_orders()] == [sell.cloid] and open_now == [CLOID, sell.cloid]
+print(f"{'ok  ' if check else 'FAIL'}  open set: in place order, final ones dropped")
+failures += 0 if check else 1
 
 print("PASS: all order-state cases" if failures == 0 else f"FAIL: {failures} cases")
 sys.exit(1 if failures else 0)

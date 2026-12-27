@@ -56,6 +56,7 @@ class StateMachine:
             self.quoter, self.reconciler = build_strategy(self.state.strategy, self.cloids)
         for _cloid, old, new, _why in changes:
             self.reconciler.risk.on_transition(old, new)
+        self.reconciler.on_changes(changes, self.state.now_ns)
         coin = self.quoter.coin
         if changes and self.state.strategy == "mm":
             print(event["ts"], f"Position {coin}: {self.state.position(coin)}")
@@ -79,7 +80,7 @@ class StateMachine:
 
     def all_orders_final(self):
         """True if no order can still be open on the exchange."""
-        return all(order.state in orders.FINAL for order in self.state.orders.orders.values())
+        return not self.state.orders.open_orders()
 
     def shutdown_complete(self):
         """True once shutdown has nothing left to wait for: every order is
@@ -87,6 +88,6 @@ class StateMachine:
         flight. What's left then is for the exchange's dead man's switch."""
         if not self.state.shutting_down:
             return False
-        return all(order.state not in orders.REQUESTED
-                   and (order.state in orders.FINAL or order.cancel_attempts >= MAX_CANCEL_ATTEMPTS)
-                   for order in self.state.orders.orders.values())
+        # Final orders have nothing left to wait for: only open ones count.
+        return all(order.state not in orders.REQUESTED and order.cancel_attempts >= MAX_CANCEL_ATTEMPTS
+                   for order in self.state.orders.open_orders())
