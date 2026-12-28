@@ -35,6 +35,7 @@ Settings come from the environment, or from a `.env` file in this folder
 | `HL_ALLOW_MAINNET` | `1` is required to send on mainnet, and means you accept the risk described under "Dead man's switch" |
 | `HL_STRATEGY` | `test` (default): one order far from the market, then cancelled. `mm`: market making (below); its orders can fill |
 | `HL_SESSION_SECONDS` | how long a session runs, in seconds (default 30) |
+| `LIGHTER_FEED` | `1`: also follow Lighter's BTC order book (market data only; nothing is sent to Lighter but the subscription) |
 
 Bad or unsafe settings stop the program before a session log is created.
 
@@ -73,6 +74,7 @@ matters (run after any change to `orders.py`):
 .venv/bin/python test_hl_rules.py
 .venv/bin/python test_strategy_mm.py
 .venv/bin/python test_reconcile.py
+.venv/bin/python test_lighter_book.py
 ```
 
 **Check** that a replay reaches the same actions the live run logged. Run it
@@ -183,6 +185,18 @@ network thread (main.py)                        reader thread (log_reader.py)
   **The kill switch** stops trading for the rest of the session (cancels
   everything, places nothing): 3 rejections in a row, a position beyond
   the cap, an order in an unknown state, or a cancel failing 3 times.
+- **Lighter's order book** (`LIGHTER_FEED=1`; step 12, stage 1): a second
+  WebSocket (`ws_2`, `wss://mainnet.zklighter.elliot.ai/stream`) on the same
+  loop, subscribed to `order_book/1` (BTC). Lighter sends one snapshot
+  (about 2,000 levels a side), then a change every ~50 ms, each chained to
+  the one before by its nonce (`begin_nonce` = the previous `nonce`). The
+  state machine rebuilds the book from the log (`lighter_book.py`); a break
+  in the chain invalidates it until a new snapshot. The network thread
+  (`lighter_feed.py`) sees the same break and resubscribes: unsubscribe,
+  wait for Lighter's `unsubscribed`, subscribe again (a subscribe straight
+  after an unsubscribe is ignored). No snapshot within 5 s fails the
+  connection. Once a second, the session prints both mids and the
+  difference in bps. The feed is heavy, about 90 KB/s of log.
 - **Two queues** (`queues.py`) are all that crosses between the network
   thread and the state machine. `EventQueue` is the session log: the
   network thread appends every event, and `read_events` reads them back,
@@ -286,6 +300,9 @@ network thread (main.py)                        reader thread (log_reader.py)
 | `quoting.py` | Machine 2: `Quote` and `Desired`, the test strategy's quoter, and a TODO list of quoting helpers. |
 | `strategy_mm.py` | Step 10's market maker as a quoter: target quotes with inventory skew. |
 | `reconcile.py` | Machine 3: desired vs actual, pending states included, to places and cancels; client order ids. |
+| `lighter_book.py` | Lighter's order book from its snapshot and chained updates; gap detection. |
+| `lighter_feed.py` | The network thread's side of the Lighter feed: subscribing, and resubscribing after a gap. |
+| `test_lighter_book.py` | The book, gaps, the resync steps and timeout, and the book in the state machine. |
 | `risk.py` | Hard limits on every Place (one set per strategy), and the kill switch. |
 | `hl_rules.py` | Hyperliquid's perp price and size precision, and the $10 minimum. |
 | `test_hl_rules.py` | Rounding cases for BTC and coins with other precisions. |

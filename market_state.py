@@ -9,12 +9,15 @@
 import json
 from decimal import Decimal
 
+import lighter_book
 import orders
 
 # The connection id main.py gives the Hyperliquid WebSocket. When a second
 # venue is added (step 12), this becomes a map from connection id to
 # venue/feed.
 WS_CONN_ID = "ws_1"
+# Lighter's market-data WebSocket (lighter_feed.py), when LIGHTER_FEED is on.
+LIGHTER_CONN_ID = "ws_2"
 
 # Any of these means the WebSocket can no longer be used.
 WS_CLOSE_EVENTS = {
@@ -63,6 +66,9 @@ class MarketState:
         # before the setting existed ran the test strategy.
         self.strategy = "test"
         self.sz_decimals = {}        # coin -> szDecimals, from market_rules
+        # Lighter's BTC book (step 12, stage 1: market data only, no trading).
+        self.lighter = lighter_book.LighterBook()
+        self.lighter_ns = None       # mono_ns of the last Lighter book message applied
 
     def mid(self):
         if self.best_bid is None or self.best_ask is None:
@@ -96,6 +102,13 @@ class MarketState:
         elif kind == MARKET_RULES_EVENT:
             self.sz_decimals = event.get("sz_decimals", {})
 
+        conn_id = event.get("conn_id")
+        if kind == "ws_receive" and conn_id == LIGHTER_CONN_ID:
+            self._lighter(event, json.loads(event["payload"]))
+            return self.orders.on_event(event)  # moves order timeouts on, like any event
+        elif conn_id == LIGHTER_CONN_ID and kind in WS_CLOSE_EVENTS:
+            self.lighter.invalidate()
+
         payload = json.loads(event["payload"]) if kind == "ws_receive" else None
         changes = self.orders.on_event(event, payload)
         for cloid, old, new, why in changes:
@@ -120,7 +133,28 @@ class MarketState:
                 # Nothing updates the book any more: forget it, so nothing
                 # (a timer-driven decision, say) can act on stale prices.
                 self.best_bid = self.best_ask = None
+        if kind == "timer":
+            self._print_mids(event)
         return changes
+
+    def _lighter(self, event, message):
+        if not str(message.get("type", "")).endswith("/order_book"):
+            return
+        result = self.lighter.apply(message)
+        if result in ("snapshot", "update"):
+            self.lighter_ns = event.get("mono_ns")
+        if result == "gap":
+            print(event["ts"], "Lighter book: gap in updates, waiting for a new snapshot")
+        elif result == "snapshot":
+            print(event["ts"], f"Lighter book: snapshot, {len(self.lighter.bids)} bids, "
+                               f"{len(self.lighter.asks)} asks, mid {self.lighter.mid()}")
+
+    def _print_mids(self, event):
+        hl, lighter = self.mid(), self.lighter.mid()
+        if lighter is None:
+            return  # no Lighter feed in this session (or no valid book yet)
+        diff = f", Lighter - HL {(lighter - hl) / hl * 10000:+.2f} bps" if hl is not None else ""
+        print(event["ts"], f"Mids: HL {hl}, Lighter {lighter}{diff}")
 
     def _apply_snapshot(self, event):
         self.positions = {p["coin"]: Decimal(p["size"]) for p in event.get("positions", [])

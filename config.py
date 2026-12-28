@@ -39,6 +39,7 @@ class Settings:
     account_address: Optional[str]  # main account: the one whose orders we follow
     strategy: str = "test"
     session_seconds: int = DEFAULT_SESSION_SECONDS
+    lighter_feed: bool = False  # also follow Lighter's BTC book (market data only)
 
     def loggable(self):
         """Everything safe to write to the log. The key is never part of it."""
@@ -51,6 +52,7 @@ class Settings:
             "account_address": self.account_address,
             "strategy": self.strategy,
             "session_seconds": self.session_seconds,
+            "lighter_feed": self.lighter_feed,
         }
 
 
@@ -107,6 +109,7 @@ def load_settings(env_path=".env"):
     if not seconds_text.isdigit() or not 1 <= int(seconds_text) <= MAX_SESSION_SECONDS:
         raise ConfigError(f"HL_SESSION_SECONDS must be a whole number from 1 to {MAX_SESSION_SECONDS}")
     session_seconds = int(seconds_text)
+    lighter_feed = (get("LIGHTER_FEED") or "") in ("1", "true", "yes")
 
     if get("HL_DRY_RUN") in ("1", "true", "yes"):
         dry_run_reason = "HL_DRY_RUN"
@@ -132,4 +135,4 @@ def load_settings(env_path=".env"):
                     dry_run=dry_run, dry_run_reason=dry_run_reason,
                     api_wallet=api_wallet if not dry_run else None,
                     account_address=account_address, strategy=strategy,
-                    session_seconds=session_seconds)
+                    session_seconds=session_seconds, lighter_feed=lighter_feed)

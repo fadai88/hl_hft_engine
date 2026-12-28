@@ -31,6 +31,8 @@ METRICS = [
     ("http_meta", "HTTP /info meta request to response headers"),
     ("book_interval", "time between two l2Book messages"),
     ("book_age", "l2Book exchange time to our receive (includes clock offset)"),
+    ("lighter_book_interval", "time between two Lighter order book messages"),
+    ("lighter_book_age", "Lighter book message time to our receive (includes clock offset)"),
     ("kernel_wait", "packet received by the kernel to its message logged"),
     ("decide", "triggering message logged to network thread taking the action"),
     ("sign", "action taken to order_sent (signing)"),
@@ -79,6 +81,7 @@ def measure(events):
     last_action_kernel = None  # kernel_ts of the packet that triggered it
     kernel_by_ts = {}   # ts of a received message -> its kernel_ts
     last_book = None
+    last_lighter_book = None
 
     for e in events:
         kind = e["event"]
@@ -112,7 +115,15 @@ def measure(events):
                 kernel_by_ts[e["ts"]] = kernel_ts
                 add("kernel_wait", kernel_ts, e["ts"])
             # Cheap checks first: almost every message is a book update.
-            if payload.startswith('{"channel":"l2Book"'):
+            if e.get("conn_id") == "ws_2":
+                if '"order_book' in payload:
+                    if last_lighter_book is not None:
+                        add("lighter_book_interval", last_lighter_book, mono)
+                    last_lighter_book = mono
+                    sent_ms = json.loads(payload).get("timestamp")
+                    if sent_ms is not None:
+                        out["lighter_book_age"].append((e["ts"] - sent_ms * MS) / MS)
+            elif payload.startswith('{"channel":"l2Book"'):
                 if last_book is not None:
                     add("book_interval", last_book, mono)
                 last_book = mono

@@ -13,6 +13,7 @@ import hl_conn
 import hl_exchange
 import hl_http
 import hl_ws
+import lighter_feed
 import log_reader
 import logger
 import queues
@@ -336,6 +337,12 @@ def main():
     https = {name: hl_http.HttpProtocol(host, "/info", json.dumps(body).encode())
              for name, body in info_requests.items()}
     ws = hl_ws.WsProtocol(host, "/ws", on_message=switch.on_message)
+    # Lighter's BTC book (market id 1), when LIGHTER_FEED is on: a second
+    # WebSocket, to another exchange, on the same loop.
+    feed = lighter_ws = None
+    if settings.lighter_feed:
+        feed = lighter_feed.LighterFeed(market_id=1)
+        lighter_ws = hl_ws.WsProtocol(lighter_feed.HOST, lighter_feed.PATH, on_message=feed.on_message)
     protocols = []
 
     try:
@@ -344,10 +351,15 @@ def main():
         for protocol, conn_id in zip(list(https.values()) + [ws], conn_ids):
             hl_conn.TlsConnection(loop, host, PORT, protocol, conn_id=conn_id).start()
             protocols.append(protocol)
+        if lighter_ws is not None:
+            hl_conn.TlsConnection(loop, lighter_feed.HOST, PORT, lighter_ws,
+                                  conn_id=lighter_feed.CONN_ID).start()
+            protocols.append(lighter_ws)
 
         def ready():
             drain_actions(reader, sender, switch)
-            done = all(http.response is not None for http in https.values()) and ws.is_open()
+            done = (all(http.response is not None for http in https.values()) and ws.is_open()
+                    and (lighter_ws is None or lighter_ws.is_open()))
             return "ready" if done else None
         reason = loop.run(SETUP_TIMEOUT, after_events=ready)
         if reason != "ready":
@@ -383,6 +395,10 @@ def main():
         for subscription in subscriptions:
             ws.send_text(json.dumps({"method": "subscribe", "subscription": subscription}))
         ws.keep_alive(PING_MESSAGE, PING_INTERVAL, SILENCE_TIMEOUT)
+        if lighter_ws is not None:
+            feed.start(lighter_ws)
+            lighter_ws.keep_alive(lighter_feed.PING_MESSAGE, lighter_feed.PING_INTERVAL,
+                                  lighter_feed.SILENCE_TIMEOUT)
         # Sent before any order. Its reply arrives in the loop below (about
         # 1 s later, so the first order may already be out): tick() ends the
         # session if it's refused or unanswered, except for the exchange's
@@ -411,7 +427,7 @@ def main():
 
         # WebSocket first, as before, so the log reads the same way; both
         # close at once on the loop.
-        close_connections(loop, [p for p in [ws, *https.values()] if p in protocols])
+        close_connections(loop, [p for p in [ws, lighter_ws, *https.values()] if p in protocols])
 
         logger.close_log()  # writes session_end, which tells the reader to stop
         reader.join()
