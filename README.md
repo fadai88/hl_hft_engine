@@ -335,6 +335,7 @@ network thread (main.py)                        reader thread (log_reader.py)
 | `test_lighter_account.py` | The snapshot, its effect on the state, and the auth token staying out of the log. |
 | `lighter_sign.py` | Lighter transactions (create order, cancel, cancel all / dead man's switch) and auth tokens, through Lighter's native signer. |
 | `fetch_lighter_signer.sh` | Downloads that signer, pinned and checksummed, into `vendor/`. |
+| `lighter_roundtrip.py` | One post-only order's life on Lighter (dead man's switch, place, cancel, abort), logged; plans and signs only, unless `--send`. |
 | `check_lighter_key.py` | Checks the Lighter key in `.env` without trading. |
 | `test_lighter_sign.py` | The signer's output, its signature scheme checked independently, nonce and replacement guards. |
 | `lighter_book.py` | Lighter's order book from its snapshot and chained updates; gap detection. |
