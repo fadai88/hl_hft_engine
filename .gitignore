@@ -16,3 +16,6 @@ log_file.txt
 live.txt
 replay.txt
 draft.py
+
+# Third-party binaries, fetched by a script (fetch_lighter_signer.sh)
+vendor/

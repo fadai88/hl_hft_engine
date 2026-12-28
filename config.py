@@ -5,8 +5,10 @@
 # the environment doesn't set. .env is in .gitignore: the key must never be
 # committed (the repository is public). See .env.example for the names.
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
+
+from eth_keys import keys
 
 import hl_sign
 
@@ -28,6 +30,19 @@ class ConfigError(Exception):
     """The settings are missing, malformed or unsafe: the session must not start."""
 
 
+# Lighter API key indexes 0-3 belong to Lighter's own apps, 255 means "all
+# keys" in queries: ours must be one of 4-254.
+LIGHTER_KEY_INDEXES = range(4, 255)
+
+
+@dataclass(frozen=True)
+class LighterCredentials:
+    account_index: int
+    api_key_index: int
+    # The API key's private key: never logged, printed or part of repr().
+    private_key: str = field(repr=False)
+
+
 @dataclass(frozen=True)
 class Settings:
     network: str
@@ -40,6 +55,7 @@ class Settings:
     strategy: str = "test"
     session_seconds: int = DEFAULT_SESSION_SECONDS
     lighter_feed: bool = False  # also follow Lighter's BTC book (market data only)
+    lighter: Optional[LighterCredentials] = None
 
     def loggable(self):
         """Everything safe to write to the log. The key is never part of it."""
@@ -53,6 +69,8 @@ class Settings:
             "strategy": self.strategy,
             "session_seconds": self.session_seconds,
             "lighter_feed": self.lighter_feed,
+            "lighter_account_index": self.lighter.account_index if self.lighter else None,
+            "lighter_api_key_index": self.lighter.api_key_index if self.lighter else None,
         }
 
 
@@ -110,6 +128,7 @@ def load_settings(env_path=".env"):
         raise ConfigError(f"HL_SESSION_SECONDS must be a whole number from 1 to {MAX_SESSION_SECONDS}")
     session_seconds = int(seconds_text)
     lighter_feed = (get("LIGHTER_FEED") or "") in ("1", "true", "yes")
+    lighter = load_lighter(get)
 
     if get("HL_DRY_RUN") in ("1", "true", "yes"):
         dry_run_reason = "HL_DRY_RUN"
@@ -135,4 +154,29 @@ def load_settings(env_path=".env"):
                     dry_run=dry_run, dry_run_reason=dry_run_reason,
                     api_wallet=api_wallet if not dry_run else None,
                     account_address=account_address, strategy=strategy,
-                    session_seconds=session_seconds, lighter_feed=lighter_feed)
+                    session_seconds=session_seconds, lighter_feed=lighter_feed, lighter=lighter)
+
+
+def load_lighter(get):
+    """LIGHTER_ACCOUNT_INDEX, LIGHTER_API_KEY_INDEX and LIGHTER_API_PRIVATE_KEY:
+    all three or none."""
+    names = ("LIGHTER_ACCOUNT_INDEX", "LIGHTER_API_KEY_INDEX", "LIGHTER_API_PRIVATE_KEY")
+    values = [get(name) for name in names]
+    if all(v is None for v in values):
+        return None
+    if any(v is None for v in values):
+        missing = [n for n, v in zip(names, values) if v is None]
+        raise ConfigError(f"Lighter needs all of {', '.join(names)}; missing {', '.join(missing)}")
+    account_text, index_text, key = values
+    if not account_text.isdigit():
+        raise ConfigError("LIGHTER_ACCOUNT_INDEX must be a whole number")
+    if not index_text.isdigit() or int(index_text) not in LIGHTER_KEY_INDEXES:
+        raise ConfigError("LIGHTER_API_KEY_INDEX must be from 4 to 254 (0-3 are Lighter's own)")
+    hex_key = key[2:] if key.startswith("0x") else key
+    try:
+        keys.PrivateKey(bytes.fromhex(hex_key))
+    except Exception:
+        # Never include the key, or the library's message about it, in an error.
+        raise ConfigError("LIGHTER_API_PRIVATE_KEY is not a valid 32-byte hex private key") from None
+    return LighterCredentials(account_index=int(account_text), api_key_index=int(index_text),
+                              private_key=hex_key)

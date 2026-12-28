@@ -35,6 +35,7 @@ Settings come from the environment, or from a `.env` file in this folder
 | `HL_ALLOW_MAINNET` | `1` is required to send on mainnet, and means you accept the risk described under "Dead man's switch" |
 | `HL_STRATEGY` | `test` (default): one order far from the market, then cancelled. `mm`: market making (below); its orders can fill |
 | `HL_SESSION_SECONDS` | how long a session runs, in seconds (default 30) |
+| `LIGHTER_ACCOUNT_INDEX`, `LIGHTER_API_KEY_INDEX`, `LIGHTER_API_PRIVATE_KEY` | Lighter account and API key (index 4-254, ECDSA). All three or none; the key is never logged. Check it with `check_lighter_key.py` |
 | `LIGHTER_FEED` | `1`: also follow Lighter's BTC order book (market data only; nothing is sent to Lighter but the subscription) |
 
 Bad or unsafe settings stop the program before a session log is created.
@@ -75,6 +76,7 @@ matters (run after any change to `orders.py`):
 .venv/bin/python test_strategy_mm.py
 .venv/bin/python test_reconcile.py
 .venv/bin/python test_lighter_book.py
+.venv/bin/python test_lighter_sign.py   # after: sh fetch_lighter_signer.sh
 ```
 
 **Check** that a replay reaches the same actions the live run logged. Run it
@@ -197,6 +199,23 @@ network thread (main.py)                        reader thread (log_reader.py)
   after an unsubscribe is ignored). No snapshot within 5 s fails the
   connection. Once a second, the session prints both mids and the
   difference in bps. The feed is heavy, about 90 KB/s of log.
+- **Lighter signing** (`lighter_sign.py`; step 12, stage 2) uses Lighter's
+  own signer, a native library from their Python SDK (Apache-2.0), loaded
+  with ctypes. It isn't in this repo: `sh fetch_lighter_signer.sh` downloads
+  it from a pinned commit (lighter-python v1.3.3) into `vendor/` and checks
+  its SHA-256. It signs a 40-byte transaction hash with the ECDSA API key,
+  Ethereum-style; `test_lighter_sign.py` checks that independently (the
+  signature must recover to the key), so a changed library would show.
+  Signing takes ~0.03 ms. Nonces are always passed in (a negative one would
+  make the library fetch its own), and it opens no network connection while
+  signing (checked with strace). Two things it decides itself: the
+  transaction deadline (`ExpiredAt`, ~10 minutes ahead; Hyperliquid's is
+  ours, 5 s) and, per key index and account, which key signs: a newer
+  `LighterSigner` for the same pair replaces the older one's key, so the
+  older one refuses to sign. `check_lighter_key.py` checks the key in
+  `.env` without sending a transaction: the library's own check against
+  the registered key, an auth token opening a private channel, and a random
+  key's token being refused.
 - **Two queues** (`queues.py`) are all that crosses between the network
   thread and the state machine. `EventQueue` is the session log: the
   network thread appends every event, and `read_events` reads them back,
@@ -300,6 +319,10 @@ network thread (main.py)                        reader thread (log_reader.py)
 | `quoting.py` | Machine 2: `Quote` and `Desired`, the test strategy's quoter, and a TODO list of quoting helpers. |
 | `strategy_mm.py` | Step 10's market maker as a quoter: target quotes with inventory skew. |
 | `reconcile.py` | Machine 3: desired vs actual, pending states included, to places and cancels; client order ids. |
+| `lighter_sign.py` | Lighter transactions (create order, cancel, cancel all / dead man's switch) and auth tokens, through Lighter's native signer. |
+| `fetch_lighter_signer.sh` | Downloads that signer, pinned and checksummed, into `vendor/`. |
+| `check_lighter_key.py` | Checks the Lighter key in `.env` without trading. |
+| `test_lighter_sign.py` | The signer's output, its signature scheme checked independently, nonce and replacement guards. |
 | `lighter_book.py` | Lighter's order book from its snapshot and chained updates; gap detection. |
 | `lighter_feed.py` | The network thread's side of the Lighter feed: subscribing, and resubscribing after a gap. |
 | `test_lighter_book.py` | The book, gaps, the resync steps and timeout, and the book in the state machine. |
