@@ -13,7 +13,9 @@ import hl_conn
 import hl_exchange
 import hl_http
 import hl_ws
+import lighter_account
 import lighter_feed
+import lighter_sign
 import log_reader
 import logger
 import queues
@@ -343,6 +345,20 @@ def main():
     if settings.lighter_feed:
         feed = lighter_feed.LighterFeed(market_id=1)
         lighter_ws = hl_ws.WsProtocol(lighter_feed.HOST, lighter_feed.PATH, on_message=feed.on_message)
+    # With a Lighter key too: the account's state at startup, over HTTP like
+    # Hyperliquid's /info, and later its private channels on ws_2.
+    lighter_https = {}
+    lighter_token = None
+    if lighter_ws is not None and settings.lighter is not None:
+        creds = settings.lighter
+        lighter_signer = lighter_sign.LighterSigner(creds.private_key, creds.api_key_index,
+                                                    creds.account_index)
+        lighter_token = lighter_account.auth_token(lighter_signer)
+        for name, (path, auth) in lighter_account.startup_requests(
+                creds.account_index, creds.api_key_index, feed.market_id).items():
+            lighter_https[name] = hl_http.HttpProtocol(
+                lighter_account.HOST, path, None,
+                secret_headers=[("Authorization", lighter_token)] if auth else [])
     protocols = []
 
     try:
@@ -355,11 +371,14 @@ def main():
             hl_conn.TlsConnection(loop, lighter_feed.HOST, PORT, lighter_ws,
                                   conn_id=lighter_feed.CONN_ID).start()
             protocols.append(lighter_ws)
+        for i, http in enumerate(lighter_https.values(), 1):
+            hl_conn.TlsConnection(loop, lighter_account.HOST, PORT, http, conn_id=f"lighter_http_{i}").start()
+            protocols.append(http)
 
         def ready():
             drain_actions(reader, sender, switch)
-            done = (all(http.response is not None for http in https.values()) and ws.is_open()
-                    and (lighter_ws is None or lighter_ws.is_open()))
+            done = (all(http.response is not None for http in [*https.values(), *lighter_https.values()])
+                    and ws.is_open() and (lighter_ws is None or lighter_ws.is_open()))
             return "ready" if done else None
         reason = loop.run(SETUP_TIMEOUT, after_events=ready)
         if reason != "ready":
@@ -384,6 +403,14 @@ def main():
             # event: the state machine starts from it, and so does replay.
             logger.log("account_snapshot", **account_snapshot(responses["positions"],
                                                               responses["open_orders"]))
+        if lighter_https:
+            lighter_responses = {}
+            for name, http in lighter_https.items():
+                status_code, body = http.response
+                if status_code != 200:
+                    raise hl_http.HTTPStatusError(f"Lighter {name} failed with status code {status_code}")
+                lighter_responses[name] = json.loads(body.decode("utf-8"))
+            logger.log(lighter_account.SNAPSHOT_EVENT, **lighter_account.snapshot(lighter_responses))
         sender.attach(ws)
 
         subscriptions = [{"type": "l2Book", "coin": "BTC", "fast": True}]
@@ -397,6 +424,9 @@ def main():
         ws.keep_alive(PING_MESSAGE, PING_INTERVAL, SILENCE_TIMEOUT)
         if lighter_ws is not None:
             feed.start(lighter_ws)
+            if lighter_token is not None:
+                lighter_account.subscribe(lighter_ws, lighter_account.subscriptions(
+                    settings.lighter.account_index, feed.market_id), lighter_token)
             lighter_ws.keep_alive(lighter_feed.PING_MESSAGE, lighter_feed.PING_INTERVAL,
                                   lighter_feed.SILENCE_TIMEOUT)
         # Sent before any order. Its reply arrives in the loop below (about
@@ -427,7 +457,8 @@ def main():
 
         # WebSocket first, as before, so the log reads the same way; both
         # close at once on the loop.
-        close_connections(loop, [p for p in [ws, lighter_ws, *https.values()] if p in protocols])
+        close_connections(loop, [p for p in [ws, lighter_ws, *https.values(), *lighter_https.values()]
+                                 if p in protocols])
 
         logger.close_log()  # writes session_end, which tells the reader to stop
         reader.join()

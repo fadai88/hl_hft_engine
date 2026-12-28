@@ -77,6 +77,7 @@ matters (run after any change to `orders.py`):
 .venv/bin/python test_reconcile.py
 .venv/bin/python test_lighter_book.py
 .venv/bin/python test_lighter_sign.py   # after: sh fetch_lighter_signer.sh
+.venv/bin/python test_lighter_account.py
 ```
 
 **Check** that a replay reaches the same actions the live run logged. Run it
@@ -216,6 +217,17 @@ network thread (main.py)                        reader thread (log_reader.py)
   `.env` without sending a transaction: the library's own check against
   the registered key, an auth token opening a private channel, and a random
   key's token being refused.
+- **The Lighter account** (`lighter_account.py`; step 12, stage 3). With
+  `LIGHTER_FEED=1` and a Lighter key, startup also fetches the account
+  (positions, collateral), its open BTC orders and the API key's next nonce
+  (GETs on `lighter_http_1..3`), and logs them as `lighter_account_snapshot`,
+  which the state machine starts from, as with Hyperliquid's. Open Lighter
+  orders at startup block trading on Lighter only. Once the book feed is up,
+  ws_2 also subscribes to the account's orders on the market, its trades and
+  its positions. Those need an auth token (signed by the API key, valid 1 h;
+  Lighter checks it on subscribe): sent, but logged as `<token>` /
+  `<redacted>` (`HttpProtocol(secret_headers=...)`,
+  `WsProtocol.send_text(logged_as=...)`).
 - **Two queues** (`queues.py`) are all that crosses between the network
   thread and the state machine. `EventQueue` is the session log: the
   network thread appends every event, and `read_events` reads them back,
@@ -319,6 +331,8 @@ network thread (main.py)                        reader thread (log_reader.py)
 | `quoting.py` | Machine 2: `Quote` and `Desired`, the test strategy's quoter, and a TODO list of quoting helpers. |
 | `strategy_mm.py` | Step 10's market maker as a quoter: target quotes with inventory skew. |
 | `reconcile.py` | Machine 3: desired vs actual, pending states included, to places and cancels; client order ids. |
+| `lighter_account.py` | The Lighter account at startup (snapshot event) and its private channels. |
+| `test_lighter_account.py` | The snapshot, its effect on the state, and the auth token staying out of the log. |
 | `lighter_sign.py` | Lighter transactions (create order, cancel, cancel all / dead man's switch) and auth tokens, through Lighter's native signer. |
 | `fetch_lighter_signer.sh` | Downloads that signer, pinned and checksummed, into `vendor/`. |
 | `check_lighter_key.py` | Checks the Lighter key in `.env` without trading. |

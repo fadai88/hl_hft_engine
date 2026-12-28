@@ -133,12 +133,14 @@ class WsProtocol:
 
     # --- called by the session ---
 
-    def send_text(self, text):
+    def send_text(self, text, *, logged_as=None):
         """Log, then send. Raises ConnectionError if it can't be sent: before
-        logging if the WebSocket isn't open, after if the send itself fails."""
+        logging if the WebSocket isn't open, after if the send itself fails.
+        `logged_as` replaces the text in the log, for a message carrying a
+        secret (an auth token)."""
         if not self.is_open():
             raise ConnectionError(f"WebSocket {self.conn_id} is not open")
-        logger.log("ws_send", conn_id=self.conn_id, payload=text)
+        logger.log("ws_send", conn_id=self.conn_id, payload=text if logged_as is None else logged_as)
         self.conn.send(self.ws.send(TextMessage(data=text)))
 
     def keep_alive(self, ping_text, ping_interval, silence_timeout):

@@ -13,12 +13,15 @@ class HTTPStatusError(Exception):
 
 
 class HttpProtocol:
-    """Sends one POST as soon as the connection is open, collects the
-    response (`response` is (status code, body bytes) once it's complete),
-    then closes the connection."""
+    """Sends one request as soon as the connection is open (a POST of `body`,
+    or a GET when body is None), collects the response (`response` is
+    (status code, body bytes) once it's complete), then closes the
+    connection. `secret_headers` are sent but logged as "<redacted>": an
+    auth token, say."""
 
-    def __init__(self, host, path, body):
+    def __init__(self, host, path, body, *, secret_headers=()):
         self.host, self.path, self.body = host, path, body
+        self.secret_headers = list(secret_headers)
         self.conn = None  # set by TlsConnection
         self.h11 = h11.Connection(our_role=h11.CLIENT)
         self.status_code = None
@@ -31,19 +34,26 @@ class HttpProtocol:
         return self.conn.conn_id
 
     def on_open(self):
-        request = h11.Request(method="POST", target=self.path,
-                              headers=[("Host", self.host),
-                                       ("Content-Type", "application/json"),
-                                       ("Content-Length", str(len(self.body))),
-                                       # We close after the response anyway; tell the server.
-                                       ("Connection", "close")])
-        payload = b"".join(chunk for chunk in (self.h11.send(request),
-                                               self.h11.send(h11.Data(data=self.body)),
-                                               self.h11.send(h11.EndOfMessage())) if chunk)
+        if self.body is not None:
+            headers = [("Host", self.host),
+                       ("Content-Type", "application/json"),
+                       ("Content-Length", str(len(self.body))),
+                       # We close after the response anyway; tell the server.
+                       ("Connection", "close")]
+            request = h11.Request(method="POST", target=self.path, headers=headers + self.secret_headers)
+            parts = (self.h11.send(request), self.h11.send(h11.Data(data=self.body)),
+                     self.h11.send(h11.EndOfMessage()))
+        else:
+            headers = [("Host", self.host), ("Connection", "close")]
+            request = h11.Request(method="GET", target=self.path, headers=headers + self.secret_headers)
+            parts = (self.h11.send(request), self.h11.send(h11.EndOfMessage()))
+        payload = b"".join(chunk for chunk in parts if chunk)
+        secret = {name.lower() for name, _ in self.secret_headers}
+        logged = [(name, "<redacted>" if name.lower() in secret else value) for name, value in headers]
+        logged += [(name, "<redacted>") for name, _ in self.secret_headers]
         logger.log("http_request", conn_id=self.conn_id, method=request.method.decode(),
-                   target=request.target.decode(),
-                   headers=[(name.decode(), value.decode()) for name, value in request.headers],
-                   body=self.body.decode("utf-8", errors="replace"))
+                   target=request.target.decode(), headers=logged,
+                   body=self.body.decode("utf-8", errors="replace") if self.body is not None else None)
         self.timer = self.conn.loop.call_later(RESPONSE_TIMEOUT, self._timeout)
         return self.conn.send(payload)
 

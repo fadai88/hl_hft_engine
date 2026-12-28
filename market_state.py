@@ -38,6 +38,10 @@ SHUTDOWN_EVENT = "shutdown_requested"
 # exchange reported them before this session did anything.
 SNAPSHOT_EVENT = "account_snapshot"
 
+# Logged at startup with the Lighter account's positions, open orders and
+# next nonce (lighter_account.py), when there's a Lighter key.
+LIGHTER_SNAPSHOT_EVENT = "lighter_account_snapshot"
+
 # Logged at startup: each perp's szDecimals, which sets its price and size
 # precision (hl_rules).
 MARKET_RULES_EVENT = "market_rules"
@@ -69,6 +73,8 @@ class MarketState:
         # Lighter's BTC book (step 12, stage 1: market data only, no trading).
         self.lighter = lighter_book.LighterBook()
         self.lighter_ns = None       # mono_ns of the last Lighter book message applied
+        self.lighter_positions = {}  # market id (int) -> signed size, from the snapshot
+        self.lighter_trading_blocked = None  # why nothing may be placed on Lighter
 
     def mid(self):
         if self.best_bid is None or self.best_ask is None:
@@ -99,6 +105,8 @@ class MarketState:
             self._apply_snapshot(event)
         elif kind == "session_config":
             self.strategy = event.get("strategy") or "test"
+        elif kind == LIGHTER_SNAPSHOT_EVENT:
+            self._apply_lighter_snapshot(event)
         elif kind == MARKET_RULES_EVENT:
             self.sz_decimals = event.get("sz_decimals", {})
 
@@ -155,6 +163,16 @@ class MarketState:
             return  # no Lighter feed in this session (or no valid book yet)
         diff = f", Lighter - HL {(lighter - hl) / hl * 10000:+.2f} bps" if hl is not None else ""
         print(event["ts"], f"Mids: HL {hl}, Lighter {lighter}{diff}")
+
+    def _apply_lighter_snapshot(self, event):
+        self.lighter_positions = {int(m): Decimal(size) for m, size in event.get("positions", {}).items()}
+        open_orders = event.get("open_orders", [])
+        print(event["ts"], f"Lighter account: positions {self.lighter_positions or 'none'}, "
+                           f"{len(open_orders)} open order(s), collateral {event.get('collateral')}")
+        if open_orders:
+            # As on Hyperliquid: orders this session didn't place block trading.
+            self.lighter_trading_blocked = f"{len(open_orders)} open Lighter order(s) at startup"
+            print(event["ts"], f"Not trading on Lighter: {self.lighter_trading_blocked}; cancel them first")
 
     def _apply_snapshot(self, event):
         self.positions = {p["coin"]: Decimal(p["size"]) for p in event.get("positions", [])

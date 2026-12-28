@@ -6,3 +6,7 @@ wsproto==1.2.0
 # Signing exchange actions (secp256k1, EIP-712, keccak) and their serialization.
 eth-account==0.13.7
 msgpack==1.1.1
+# A C secp256k1 backend: eth-keys uses it automatically when it's installed.
+# Without it signing falls back to pure Python, ~10x slower (2.6 ms vs 0.25 ms
+# per Hyperliquid order, measured), which held up the next decision.
+coincurve==20.0.0
