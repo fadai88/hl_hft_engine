@@ -36,9 +36,13 @@ HOST = lighter_feed.HOST
 REPLY_TIMEOUT = 10      # seconds; answers take ~0.3 s (the network round trip)
 RESYNC_DELAY = 1.0      # seconds after the last answer, before asking for nextNonce
 RESYNC_RETRY = 2.0      # seconds between attempts if the GET fails
-# A resting order's own expiry: a backstop if everything else fails (the
-# session's cancels, the dead man's switch). Lighter's minimum is 5 minutes.
-ORDER_EXPIRY_MS = 10 * 60_000
+# Every order's own expiry, enforced by Lighter whatever happens here: if
+# the process dies, nothing it placed rests longer than this. It is the
+# Lighter dead man's switch: a scheduled cancel-all can't be nearer than
+# 5 minutes either, and every renewal would cost volume quota. Lighter's
+# minimum is 5 minutes; 6 leaves room for clock differences. A quote that
+# rests longer expires (canceled-expired) and is placed again.
+ORDER_EXPIRY_MS = 6 * 60_000
 
 
 def to_units(value, decimals):

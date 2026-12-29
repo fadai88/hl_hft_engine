@@ -21,7 +21,9 @@ NETWORKS = {
 # (steps 5-9); "mm" quotes both sides with inventory skew (step 10). Logged in
 # session_config, and the state machine reads it from there, so a replay runs
 # the strategy its session ran.
-STRATEGIES = ("test", "mm")
+STRATEGIES = ("test", "mm", "lighter_test")
+# Strategies that trade on Lighter: they need its feed and key.
+LIGHTER_STRATEGIES = ("lighter_test",)
 DEFAULT_SESSION_SECONDS = 30
 MAX_SESSION_SECONDS = 24 * 3600
 
@@ -149,6 +151,10 @@ def load_settings(env_path=".env"):
                 "accept that if the process is killed hard (kill -9, power loss), resting "
                 "orders stay open unless the exchange's dead man's switch is available, "
                 "which needs $1M of traded volume")
+
+    if strategy in LIGHTER_STRATEGIES and (not lighter_feed or lighter is None):
+        raise ConfigError(f"HL_STRATEGY={strategy} trades on Lighter: it needs LIGHTER_FEED=1 and the "
+                          f"Lighter key (LIGHTER_ACCOUNT_INDEX, LIGHTER_API_KEY_INDEX, LIGHTER_API_PRIVATE_KEY)")
 
     return Settings(network=network, host=NETWORKS[network], is_mainnet=is_mainnet,
                     dry_run=dry_run, dry_run_reason=dry_run_reason,

@@ -39,6 +39,10 @@ TEST_LIMITS = Limits(max_order_size=Decimal("0.001"), max_order_value=Decimal("1
 # Lighter (step 12): the same bounds as market making on Hyperliquid; its
 # own minimum order value ($10) comes from the market rules (venues.py).
 LIGHTER_LIMITS = Limits()
+# The Lighter test strategy's one order (quoting.LighterTestQuoter): ~$11,
+# 5% below the bid. Like TEST_LIMITS, a leftover position is no reason to
+# stop it; a large one still is.
+LIGHTER_TEST_LIMITS = Limits(max_distance_from_mid=Decimal("0.06"), max_position=Decimal("0.01"))
 
 class Risk:
     def __init__(self, limits=Limits()):

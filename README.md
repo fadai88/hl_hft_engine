@@ -268,6 +268,15 @@ network thread (main.py)                        reader thread (log_reader.py)
   than 5 s, and client order indexes come from the session's first ts
   (unique across sessions, identical in replay, below 2^48). No strategy
   quotes on Lighter yet.
+- **The Lighter test strategy** (`HL_STRATEGY=lighter_test`; step 12,
+  stage 5; needs `LIGHTER_FEED=1` and the Lighter key). One post-only BTC
+  buy 5% below Lighter's best bid, just over $11, wanted for 100 Lighter
+  book updates (~5 s), then cancelled; once it's final, nothing more, and
+  nothing on Hyperliquid. Lighter's dead man's switch is each order's own
+  expiry, 6 minutes ahead (`lighter_sender.ORDER_EXPIRY_MS`), enforced by
+  Lighter whatever happens here: a scheduled cancel-all can't be nearer
+  than 5 minutes either, and each renewal would cost volume quota. A quote
+  that rests longer is placed again.
 - **Two queues** (`queues.py`) are all that crosses between the network
   thread and the state machine. `EventQueue` is the session log: the
   network thread appends every event, and `read_events` reads them back,

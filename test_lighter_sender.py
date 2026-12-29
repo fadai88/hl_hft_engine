@@ -6,6 +6,7 @@
 # Usage: python3 test_lighter_sender.py   (after sh fetch_lighter_signer.sh)
 import json
 import sys
+import time
 from decimal import Decimal as D
 from types import SimpleNamespace
 
@@ -122,8 +123,9 @@ check("place: a jsonapi/sendtx frame with our id", frame["type"] == "jsonapi/sen
 check("place: Lighter units, post-only, buy, our nonce",
       (info["BaseAmount"], info["Price"], info["IsAsk"], info["TimeInForce"], info["Nonce"],
        info["ClientOrderIndex"]) == (24, 461957, 0, lighter_sign.TIF_POST_ONLY, 7, 101), info)
-check("place: an order expiry ~10 min ahead (Lighter's minimum is 5)",
-      info["OrderExpiry"] - info["ExpiredAt"] > -60_000 and info["OrderExpiry"] > 0)
+ahead = info["OrderExpiry"] - int(time.time() * 1000)
+check("place: the order expires ~6 min ahead (Lighter's minimum is 5)",
+      5.5 * 60_000 < ahead <= 6 * 60_000, ahead)
 s.execute(1, 2, CANCEL)
 cancel = ws.sent[1]["data"]
 check("cancel: by client order index, next nonce", cancel["tx_type"] == 15

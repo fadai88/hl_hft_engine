@@ -220,5 +220,49 @@ s.book()
 check("the test strategy: no Lighter decisions", not s.sm.lighter_reconciler.slots
       and not s.tracker().orders)
 
+# --- the Lighter test strategy (HL_STRATEGY=lighter_test)
+s = Session()
+s.feed({"event": "session_config", "strategy": "lighter_test"})
+check("lighter_test: its quoter", isinstance(s.sm.quoter, quoting.LighterTestQuoter))
+decided = s.book(best_bid="48600.0")
+check("lighter_test: one LighterPlace on the first Lighter book", len(decided) == 1
+      and isinstance(decided[0], actions.LighterPlace), decided)
+place = decided[0]
+check("lighter_test: post-only buy 5% below the bid, on the $0.1 grid",
+      place.is_buy and place.post_only and place.price == D("46170.0"), place)
+check("lighter_test: just over $11, on the size grid", D("11") <= place.price * place.size < D("11.5")
+      and place.size == place.size.quantize(D("0.00001")), place.price * place.size)
+check("lighter_test: nothing on Hyperliquid", not s.sm.state.orders.orders)
+coi = place.client_order_index
+s.order_update(coi, "open")
+for _ in range(quoting.LIGHTER_TEST_UPDATES - 1):
+    assert s.book() == []
+decided = s.book()
+check("lighter_test: cancelled after its book updates", decided == [actions.LighterCancel(1, coi)], decided)
+s.order_update(coi, "canceled")
+check("lighter_test: then nothing more", all(s.book() == [] for _ in range(5)))
+s = Session()
+s.feed({"event": "session_config", "strategy": "lighter_test"})
+coi = s.book()[0].client_order_index
+s.feed({"event": "action_not_sent", "kind": "LighterPlace", "client_order_index": coi, "reason": "dry_run"})
+check("lighter_test, dry run: one place, never again", all(s.book() == [] for _ in range(5)))
+
+import os  # noqa: E402
+import tempfile  # noqa: E402
+
+import config  # noqa: E402
+with tempfile.TemporaryDirectory() as folder:
+    env_path = os.path.join(folder, ".env")
+    with open(env_path, "w") as f:
+        f.write("HL_NETWORK=testnet\nHL_DRY_RUN=1\nHL_STRATEGY=lighter_test\n")
+    saved = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith(("HL_", "LIGHTER_"))}
+    try:
+        config.load_settings(env_path)
+        check("config: lighter_test without the Lighter feed and key is refused", False)
+    except config.ConfigError as e:
+        check("config: lighter_test without the Lighter feed and key is refused", "LIGHTER_FEED" in str(e), e)
+    finally:
+        os.environ.update(saved)
+
 print("PASS: all venue cases" if failures == 0 else f"FAIL: {failures} cases")
 sys.exit(1 if failures else 0)
