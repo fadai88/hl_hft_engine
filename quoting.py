@@ -27,12 +27,14 @@ import orders
 
 @dataclass(frozen=True)
 class Quote:
-    """One order a quoter wants resting."""
+    """One order a quoter wants resting. The venue: venues.HYPERLIQUID or
+    venues.LIGHTER (step 12); the coin is named the same on both."""
     coin: str
     is_buy: bool
     price: Decimal
     size: Decimal
     post_only: bool = False
+    venue: str = "hyperliquid"
 
 
 @dataclass(frozen=True)
@@ -44,8 +46,10 @@ class Desired:
     tolerance: Decimal = Decimal(0)
 
 
-def slot(coin, is_buy):
-    return (coin, is_buy)
+def slot(coin, is_buy, venue="hyperliquid"):
+    """Hyperliquid slots stay (coin, is_buy), as before step 12; others
+    carry their venue first (venues.venue_of)."""
+    return (coin, is_buy) if venue == "hyperliquid" else (venue, coin, is_buy)
 
 
 # The test strategy (steps 5-9): one BTC buy 10% below the best bid, which

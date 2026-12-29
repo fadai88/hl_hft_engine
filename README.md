@@ -80,6 +80,7 @@ matters (run after any change to `orders.py`):
 .venv/bin/python test_lighter_account.py
 .venv/bin/python test_lighter_orders.py
 .venv/bin/python test_lighter_sender.py   # after: sh fetch_lighter_signer.sh
+.venv/bin/python test_venues.py
 ```
 
 **Check** that a replay reaches the same actions the live run logged. Run it
@@ -252,6 +253,21 @@ network thread (main.py)                        reader thread (log_reader.py)
   quota (`accountLimits`): on an Advanced account each new order costs one
   unit, cancels are free. The auth token lasts 7 h (Lighter refuses more
   than 8); a longer session gets a warning.
+- **Deciding on two exchanges** (step 12, stage 4). Everything
+  exchange-specific the reconciler and risk checks need (tracker, book,
+  position, minimum order value, ids, actions, reasons not to place) is
+  behind a venue (`venues.py`), so the same rules decide on both; each
+  exchange has its own reconciler and limits (`risk.LIGHTER_LIMITS`). A
+  quote says its venue: Hyperliquid's slots are still `(coin, is_buy)`,
+  Lighter's `("lighter", coin, is_buy)`. Hyperliquid is decided first,
+  exactly as before (replay of every session is unchanged). Either venue's
+  kill reason halts both, and shutdown cancels on both and waits for both.
+  On Lighter, nothing is decided while the sender resyncs its nonce (seen in
+  the log), nothing is placed below a volume quota reserve
+  (`LIGHTER_QUOTA_RESERVE`), without market rules or on a Lighter book older
+  than 5 s, and client order indexes come from the session's first ts
+  (unique across sessions, identical in replay, below 2^48). No strategy
+  quotes on Lighter yet.
 - **Two queues** (`queues.py`) are all that crosses between the network
   thread and the state machine. `EventQueue` is the session log: the
   network thread appends every event, and `read_events` reads them back,
@@ -355,6 +371,8 @@ network thread (main.py)                        reader thread (log_reader.py)
 | `quoting.py` | Machine 2: `Quote` and `Desired`, the test strategy's quoter, and a TODO list of quoting helpers. |
 | `strategy_mm.py` | Step 10's market maker as a quoter: target quotes with inventory skew. |
 | `reconcile.py` | Machine 3: desired vs actual, pending states included, to places and cancels; client order ids. |
+| `venues.py` | Hyperliquid and Lighter as venues for the reconciler and risk checks. |
+| `test_venues.py` | Deciding on Lighter through the whole state machine. |
 | `lighter_sender.py` | Lighter transactions out on ws_2: units, nonces, answers, nonce resync. |
 | `lighter_orders.py` | Lighter order states from the log. |
 | `test_lighter_sender.py`, `test_lighter_orders.py` | Their tests (fakes and a throwaway key; nothing reaches Lighter). |

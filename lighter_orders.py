@@ -31,6 +31,11 @@ CONN_ID = "ws_2"
 PLACE, CANCEL = "LighterPlace", "LighterCancel"
 TX_SENT_EVENT = "lighter_tx_sent"
 TX_RESULT_EVENT = "lighter_tx_result"
+RESYNC_STARTED_EVENT = "lighter_nonce_resync_started"
+RESYNCED_EVENT = "lighter_nonce_resynced"
+# Coins of the markets we trade, for the same order interface as
+# Hyperliquid's (order.coin), which risk.py and reconcile.py use.
+MARKET_COINS = {1: "BTC"}
 
 # Lighter's statuses (its SDK's Order model). in-progress and pending change
 # nothing; every "canceled-..." is a cancel, or, for an order that never
@@ -58,6 +63,15 @@ class LighterOrder:
     last_error: Optional[str] = None
     ever_rested: bool = False
 
+    # The interface reconcile.py and risk.py use for Hyperliquid's orders.
+    @property
+    def cloid(self):
+        return self.client_order_index
+
+    @property
+    def coin(self):
+        return MARKET_COINS.get(self.market_id, f"market {self.market_id}")
+
 
 class LighterOrderTracker:
     def __init__(self):
@@ -66,6 +80,9 @@ class LighterOrderTracker:
         self.open = {}            # client order index -> LighterOrder, not final yet
         self.filled_position = {}  # market id -> signed size filled by this session's orders
         self.volume_quota = None  # Lighter's volume_quota_remaining, as last reported
+        # The sender re-reading its nonce: it sends nothing until done, so
+        # nothing should be decided for it (lighter_nonce_resync_* events).
+        self.nonce_resync = False
 
     # --- our own requests ---
 
@@ -100,6 +117,10 @@ class LighterOrderTracker:
             self.txs[event["tx_id"]] = (event.get("client_order_index"), event.get("kind"))
         elif kind == TX_RESULT_EVENT:
             self._tx_result(event, changes)
+        elif kind == RESYNC_STARTED_EVENT:
+            self.nonce_resync = True
+        elif kind == RESYNCED_EVENT:
+            self.nonce_resync = False
         elif kind == "ws_receive" and event.get("conn_id") == CONN_ID and payload is not None:
             message_type = str(payload.get("type", ""))
             if message_type.endswith("/account_orders"):
@@ -137,6 +158,9 @@ class LighterOrderTracker:
         if event["kind"] == PLACE:
             self._move(order, NOT_SENT, why, changes)
         else:
+            if event.get("reason") == "nonce_resync" and order.cancel_attempts > 0:
+                # Never tried on Lighter: doesn't use up one of its attempts.
+                order.cancel_attempts -= 1
             self._cancel_failed(order, why, changes)
 
     def _tx_result(self, event, changes):

@@ -3,6 +3,10 @@
 # OrderTracker sees it, pending states included, and decides the places and
 # cancels that close the gap. Every Place goes through risk.py first.
 #
+# One reconciler per exchange (step 12): everything exchange-specific (its
+# tracker, book, position, minimum, ids, actions) comes from its venue
+# (venues.py), so the rules below are the same on Hyperliquid and Lighter.
+#
 # Per slot, with `order` the slot's current order:
 #
 #   order in flight (place or cancel requested) -> wait for the answer
@@ -24,10 +28,9 @@
 # A slot gets a new order only once its old one is final, so a slot never
 # has two orders on the exchange: a requote is a cancel, then a place on the
 # event that confirms the cancel.
-import dataclasses
-
 import actions
 import orders
+import venues
 
 # A failed cancel is retried on a later event, up to this many in total.
 MAX_CANCEL_ATTEMPTS = 3
@@ -57,12 +60,19 @@ class CloidSource:
 
 
 class Reconciler:
-    def __init__(self, risk, cloids):
+    def __init__(self, risk, venue):
+        """venue: a venues.HyperliquidVenue or venues.LighterVenue. (A
+        CloidSource, as before step 12, means Hyperliquid.)"""
         self.risk = risk
-        self.cloids = cloids
-        self.slots = {}           # slot -> cloid of its current order
+        self.venue = venue if hasattr(venue, "tracker") else venues.HyperliquidVenue(venue)
+        self.slots = {}           # slot -> id of its current order (cloid, or Lighter client order index)
         self.last_refusal = None  # printed once, not on every event
         self.wait_for_book = {}   # slot -> mono_ns of a failed place: wait for a newer book
+
+    @property
+    def cloids(self):
+        """Hyperliquid's id source (tests reach for it)."""
+        return getattr(self.venue, "cloids", None)
 
     def on_changes(self, changes, now_ns):
         """Order state changes the latest event caused (MarketState.update)."""
@@ -73,8 +83,11 @@ class Reconciler:
 
     def reconcile(self, desired, state, event):
         """The actions that move what's out there towards `desired`."""
-        tracker = state.orders
+        venue = self.venue
+        tracker = venue.tracker(state)
         now_ns = state.now_ns
+        if venue.paused(state):
+            return []  # it sends nothing now: decide when it does
         # Slots with an order but no entry in desired count as wanting nothing.
         wanted = dict(desired.quotes)
         for key in self.slots:
@@ -93,13 +106,14 @@ class Reconciler:
                 if order.cancel_attempts >= MAX_CANCEL_ATTEMPTS:
                     continue  # given up; the kill switch hears of it (risk.kill_reason)
                 tracker.cancel_requested(order.cloid, now_ns)
-                decisions.append(actions.Cancel(order.coin, order.cloid))
+                decisions.append(venue.cancel(order))
                 continue
             if quote is None:
                 continue
             failed_at = self.wait_for_book.get(key)
             if failed_at is not None:
-                if state.book_ns is None or state.book_ns <= failed_at:
+                book_ns = venue.book(state)[3]
+                if book_ns is None or book_ns <= failed_at:
                     continue  # still the book the failed place was priced on
                 del self.wait_for_book[key]
             place = self._place(key, quote, state, event)
@@ -108,24 +122,31 @@ class Reconciler:
         return decisions
 
     def _place(self, key, quote, state, event):
-        # The cloid is only taken once the order passes: refused ones use none.
+        # The id is only taken once the order passes: refused ones use none.
+        venue = self.venue
         candidate = actions.Place(coin=quote.coin, is_buy=quote.is_buy, price=quote.price,
                                   size=quote.size, cloid="", post_only=quote.post_only)
-        refusal = self.risk.check_place(candidate, now_ns=state.now_ns, mid=state.mid(),
-                                        best_bid=state.best_bid, best_ask=state.best_ask,
-                                        book_ns=state.book_ns, position=state.position(quote.coin),
-                                        tracker=state.orders)
+        mid, best_bid, best_ask, book_ns = venue.book(state)
+        refusal = venue.refusal(state)
+        if refusal is None:
+            refusal = self.risk.check_place(candidate, now_ns=state.now_ns, mid=mid, best_bid=best_bid,
+                                            best_ask=best_ask, book_ns=book_ns,
+                                            position=venue.position(state, quote.coin),
+                                            tracker=venue.tracker(state),
+                                            min_order_value=venue.min_order_value(state, quote.coin))
         if refusal is not None:
             if refusal != self.last_refusal:
+                where = "" if venue.name == venues.HYPERLIQUID else f" on {venue.name}"
                 print(event["ts"], f"Risk: not placing {'bid' if quote.is_buy else 'ask'} "
-                                   f"{quote.size} @ {quote.price}: {refusal}")
+                                   f"{quote.size} @ {quote.price}{where}: {refusal}")
                 self.last_refusal = refusal
             return None
         self.last_refusal = None
-        place = dataclasses.replace(candidate, cloid=self.cloids.new())
+        order_id = venue.new_id()
+        place = venue.place(candidate, order_id)
         self.risk.placed(state.now_ns)
-        state.orders.place_requested(place, state.now_ns)
-        self.slots[key] = place.cloid
+        venue.tracker(state).place_requested(place, state.now_ns)
+        self.slots[key] = order_id
         return place
 
     def cancel_all(self, state):
@@ -133,8 +154,11 @@ class Reconciler:
         switch). Orders with a request in flight are left until its answer
         arrives (or they time out into unknown), then cancelled."""
         cancels = []
-        for order in state.orders.open_orders():
+        tracker = self.venue.tracker(state)
+        if self.venue.paused(state):
+            return cancels  # sent once it isn't
+        for order in tracker.open_orders():
             if order.state in CANCELLABLE and order.cancel_attempts < MAX_CANCEL_ATTEMPTS:
-                state.orders.cancel_requested(order.cloid, state.now_ns)
-                cancels.append(actions.Cancel(order.coin, order.cloid))
+                tracker.cancel_requested(order.cloid, state.now_ns)
+                cancels.append(self.venue.cancel(order))
         return cancels

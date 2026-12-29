@@ -36,14 +36,21 @@ TEST_LIMITS = Limits(max_order_size=Decimal("0.001"), max_order_value=Decimal("1
                      max_distance_from_mid=Decimal("0.11"), max_position=Decimal("0.01"))
 
 
+# Lighter (step 12): the same bounds as market making on Hyperliquid; its
+# own minimum order value ($10) comes from the market rules (venues.py).
+LIGHTER_LIMITS = Limits()
+
 class Risk:
     def __init__(self, limits=Limits()):
         self.limits = limits
         self.place_times = deque()   # mono_ns of recent Places
         self.rejections_in_a_row = 0
 
-    def check_place(self, place, *, now_ns, mid, best_bid, best_ask, book_ns, position, tracker):
-        """None if `place` may go out, otherwise why not."""
+    def check_place(self, place, *, now_ns, mid, best_bid, best_ask, book_ns, position, tracker,
+                    min_order_value=hl_rules.MIN_ORDER_VALUE):
+        """None if `place` may go out, otherwise why not. `tracker` is the
+        venue's (orders.OrderTracker or lighter_orders.LighterOrderTracker),
+        `min_order_value` the venue's minimum."""
         lim = self.limits
         if now_ns is None or book_ns is None or now_ns - book_ns > lim.max_book_age_ns:
             return "book too old"
@@ -52,8 +59,12 @@ class Risk:
         value = place.price * place.size
         if value > lim.max_order_value:
             return f"value {value} > {lim.max_order_value}"
-        if value < hl_rules.MIN_ORDER_VALUE:
-            return f"value {value} < the exchange's minimum {hl_rules.MIN_ORDER_VALUE}"
+        if min_order_value is None:
+            return "the exchange's minimum order value is unknown"
+        if value < min_order_value:
+            return f"value {value} < the exchange's minimum {min_order_value}"
+        if mid is None:
+            return "no mid"
         if abs(place.price - mid) / mid > lim.max_distance_from_mid:
             return f"price {place.price} more than {lim.max_distance_from_mid:%} from mid {mid}"
         if place.is_buy and best_ask is not None and place.price >= best_ask:

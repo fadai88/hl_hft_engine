@@ -1,0 +1,224 @@
+# Tests for deciding on two exchanges (step 12, stage 4): venues.py, the
+# venue-aware reconciler and the state machine, driven by logged events
+# only, with a quoter that wants Lighter quotes. Hyperliquid's own decisions
+# are covered by test_reconcile, test_strategy_mm and test_shutdown (and
+# replay of every real session), which this stage must leave unchanged.
+#
+# Usage: python3 test_venues.py
+import contextlib
+import io
+import json
+import sys
+from decimal import Decimal as D
+
+import actions
+import lighter_orders as lo
+import orders
+import quoting
+import state_machine
+import venues
+
+failures = 0
+S = 1_000_000_000
+ACCOUNT = 900001
+FIRST_TS = 1_798_500_000_123_456_789
+
+
+def check(name, condition, detail=""):
+    global failures
+    if not condition:
+        failures += 1
+    print(f"{'ok  ' if condition else 'FAIL'}  {name}" + ("" if condition else f": {detail}"))
+
+
+class LighterQuoter:
+    """Wants whatever `quotes` holds, on Lighter."""
+    coin = "BTC"
+    venues = (venues.HYPERLIQUID, venues.LIGHTER)
+
+    def __init__(self):
+        self.quotes = {}
+        self.tolerance = D("1")
+
+    def desired(self, state):
+        return quoting.Desired(dict(self.quotes), self.tolerance)
+
+
+BID = quoting.slot("BTC", True, venues.LIGHTER)
+ASK = quoting.slot("BTC", False, venues.LIGHTER)
+
+
+def bid(price="48500.0", size="0.00030"):
+    return quoting.Quote("BTC", True, D(price), D(size), post_only=True, venue=venues.LIGHTER)
+
+
+def levels(pairs):
+    return [{"price": p, "size": s} for p, s in pairs]
+
+
+class Session:
+    def __init__(self, quota=998, open_orders=(), rules=True):
+        self.sm = state_machine.StateMachine()
+        self.sm.quoter = LighterQuoter()
+        self.ns = 100 * S
+        self.ts = FIRST_TS
+        self.book_nonce = 0
+        self.feed({"event": "session_start"})
+        snapshot = {"account_index": ACCOUNT, "collateral": "231", "positions": {}, "open_orders": list(open_orders),
+                    "next_nonce": 1, "cancel_all_time": 0, "tier": "advanced", "volume_quota": quota,
+                    "market_rules": {"1": {"size_decimals": 5, "price_decimals": 1, "min_base_amount": "0.00007",
+                                           "min_quote_amount": "10.000000"}} if rules else {}}
+        self.feed({"event": "lighter_account_snapshot", **snapshot})
+
+    def feed(self, event, dt=0.01):
+        self.ns += int(dt * S)
+        self.ts += int(dt * S)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            decided = self.sm.update({"ts": self.ts, "mono_ns": self.ns, **event})
+        self.out = out.getvalue()
+        return decided
+
+    def ws2(self, message, dt=0.01):
+        return self.feed({"event": "ws_receive", "conn_id": "ws_2", "payload": json.dumps(message)}, dt)
+
+    def book(self, best_bid="48600.0", best_ask="48600.1"):
+        if self.book_nonce == 0:
+            message = {"type": "subscribed/order_book", "channel": "order_book:1",
+                       "order_book": {"bids": levels([(best_bid, "1")]), "asks": levels([(best_ask, "1")]),
+                                      "nonce": 1, "begin_nonce": 0}}
+        else:
+            message = {"type": "update/order_book", "channel": "order_book:1",
+                       "order_book": {"bids": levels([(best_bid, "2")]), "asks": [], "nonce": self.book_nonce + 1,
+                                      "begin_nonce": self.book_nonce}}
+        self.book_nonce += 1
+        return self.ws2(message)
+
+    def order_update(self, coi, status, filled="0.00000", kind="update/account_orders"):
+        info = {"order_index": (1 << 48) + coi, "client_order_index": coi, "market_index": 1,
+                "initial_base_amount": "0.00030", "filled_base_amount": filled, "status": status, "price": "48500.0"}
+        return self.ws2({"type": kind, "channel": "account_orders:1", "orders": {"1": [info]}})
+
+    def tracker(self):
+        return self.sm.state.lighter_orders
+
+
+# --- ids
+ids = venues.LighterIds()
+ids.start(FIRST_TS)
+first, second = ids.new(), ids.new()
+check("Lighter ids: from the session's first ts, distinct, below 2^48", first != second
+      and 0 < first < (1 << 48) and 0 < second < (1 << 48) and second == first + 1)
+again = venues.LighterIds()
+again.start(FIRST_TS)
+check("Lighter ids: the same in replay", again.new() == first)
+later = venues.LighterIds()
+later.start(FIRST_TS + 5 * S)
+check("Lighter ids: a later session uses others", later.new() != first)
+check("slots: Hyperliquid's unchanged, Lighter's carry the venue",
+      quoting.slot("BTC", True) == ("BTC", True) and venues.venue_of(("BTC", True)) == venues.HYPERLIQUID
+      and venues.venue_of(BID) == venues.LIGHTER)
+
+# --- placing on Lighter
+s = Session()
+s.sm.quoter.quotes = {BID: bid()}
+check("no Lighter book yet: nothing", s.feed({"event": "timer"}) == [])
+decided = s.book()
+check("with a book: one LighterPlace", len(decided) == 1 and isinstance(decided[0], actions.LighterPlace), decided)
+place = decided[0]
+check("the place: market 1, buy, price, size, post-only, a Lighter id",
+      (place.market_id, place.is_buy, place.price, place.size, place.post_only) == (1, True, D("48500.0"),
+                                                                                   D("0.00030"), True)
+      and 0 < place.client_order_index < (1 << 48))
+coi = place.client_order_index
+check("tracked as place_requested on the Lighter tracker, not Hyperliquid's",
+      s.tracker().orders[coi].state == orders.PLACE_REQUESTED and not s.sm.state.orders.orders)
+check("in flight: nothing more", s.book() == [])
+s.feed({"event": lo.TX_SENT_EVENT, "tx_id": "L1", "kind": lo.PLACE, "client_order_index": coi, "nonce": 1})
+s.feed({"event": lo.TX_RESULT_EVENT, "tx_id": "L1", "accepted": True, "volume_quota": 997})
+s.order_update(coi, "open")
+check("open: resting, and wanted as it is: nothing", s.tracker().orders[coi].state == orders.RESTING
+      and s.book() == [])
+s.sm.quoter.quotes = {BID: bid(price="48500.9")}
+check("within the tolerance: left alone", s.book() == [])
+s.sm.quoter.quotes = {BID: bid(price="48502.0")}
+decided = s.book()
+check("moved beyond the tolerance: a LighterCancel by client order index",
+      decided == [actions.LighterCancel(1, coi)], decided)
+decided = s.order_update(coi, "canceled")
+check("cancelled: the new price placed on that same event, with a new id", len(decided) == 1 and decided[0].price == D("48502.0")
+      and decided[0].client_order_index == coi + 1, decided)
+
+# --- refusals
+s = Session(quota=5)
+s.sm.quoter.quotes = {BID: bid()}
+check("volume quota below the reserve: no place", s.book() == [] and "quota" in s.out, s.out)
+s = Session(open_orders=[{"order_index": 5}])
+s.sm.quoter.quotes = {BID: bid()}
+check("open Lighter orders at startup: no place", s.book() == [] and "open Lighter order" in s.out, s.out)
+s = Session(rules=False)
+s.sm.quoter.quotes = {BID: bid()}
+check("no market rules: no place", s.book() == [] and "market rules" in s.out, s.out)
+s = Session()
+s.sm.quoter.quotes = {BID: bid(size="0.00010")}
+check("below Lighter's $10 minimum: no place", s.book() == [] and "minimum 10" in s.out, s.out)
+s = Session()
+s.sm.quoter.quotes = {BID: bid(price="48600.1")}
+check("a buy at the ask: no place", s.book() == [] and "cross the ask" in s.out, s.out)
+s = Session()
+s.book()
+s.sm.quoter.quotes = {BID: bid()}
+decided = s.feed({"event": "timer"}, dt=6)
+check("a Lighter book older than 5 s: no place", decided == [] and "book too old" in s.out, (decided, s.out))
+
+# --- the nonce resync pauses Lighter decisions
+s = Session()
+s.sm.quoter.quotes = {BID: bid()}
+s.feed({"event": lo.RESYNC_STARTED_EVENT, "reason": "L1 refused"})
+check("during a nonce resync: nothing decided for Lighter", s.book() == [])
+decided = s.feed({"event": lo.RESYNCED_EVENT, "local_next_nonce": 3, "lighter_next_nonce": 2})
+check("placed as soon as it's over", len(decided) == 1 and isinstance(decided[0], actions.LighterPlace), decided)
+
+# --- a rejected place waits for a newer Lighter book
+s = Session()
+s.sm.quoter.quotes = {BID: bid()}
+coi = s.book()[0].client_order_index
+s.order_update(coi, "canceled-post-only")
+check("canceled-post-only before resting: rejected", s.tracker().orders[coi].state == orders.REJECTED)
+check("then not re-placed on the same book", s.feed({"event": "timer"}) == [])
+check("but on the next Lighter book", len(s.book()) == 1)
+
+# --- shutdown and the kill switch cover Lighter
+s = Session()
+s.sm.quoter.quotes = {BID: bid()}
+coi = s.book()[0].client_order_index
+s.order_update(coi, "open")
+decided = s.feed({"event": "shutdown_requested"})
+check("shutdown: the Lighter order cancelled", decided == [actions.LighterCancel(1, coi)], decided)
+check("shutdown: not final until the cancel lands", not s.sm.all_orders_final())
+s.order_update(coi, "canceled")
+check("then everything final", s.sm.all_orders_final() and s.sm.shutdown_complete())
+s = Session()
+s.sm.quoter.quotes = {BID: bid()}
+coi = s.book()[0].client_order_index
+decided = s.feed({"event": "timer"}, dt=11)
+check("a Lighter order with no news for 10 s: unknown, so the kill switch cancels it on that event",
+      s.sm.halted and "unknown state" in s.sm.halted and s.sm.halted.startswith("Lighter")
+      and decided == [actions.LighterCancel(1, coi)], (s.sm.halted, decided))
+s.order_update(coi, "canceled")
+check("halted: nothing placed again", s.book() == [])
+s = Session()
+s.sm.quoter.quotes = {BID: bid()}
+coi = s.book()[0].client_order_index
+s.order_update(coi, "open")
+s.order_update(coi, "filled", filled="0.00030")
+check("a Lighter fill moves the Lighter position", s.sm.state.lighter_position(1) == D("0.00030"))
+
+# --- a Hyperliquid-only quoter never touches Lighter
+s = Session()
+s.sm.quoter = quoting.TestQuoter()
+s.book()
+check("the test strategy: no Lighter decisions", not s.sm.lighter_reconciler.slots
+      and not s.tracker().orders)
+
+print("PASS: all venue cases" if failures == 0 else f"FAIL: {failures} cases")
+sys.exit(1 if failures else 0)
