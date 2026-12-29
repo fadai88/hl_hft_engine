@@ -78,6 +78,8 @@ matters (run after any change to `orders.py`):
 .venv/bin/python test_lighter_book.py
 .venv/bin/python test_lighter_sign.py   # after: sh fetch_lighter_signer.sh
 .venv/bin/python test_lighter_account.py
+.venv/bin/python test_lighter_orders.py
+.venv/bin/python test_lighter_sender.py   # after: sh fetch_lighter_signer.sh
 ```
 
 **Check** that a replay reaches the same actions the live run logged. Run it
@@ -228,6 +230,28 @@ network thread (main.py)                        reader thread (log_reader.py)
   Lighter checks it on subscribe): sent, but logged as `<token>` /
   `<redacted>` (`HttpProtocol(secret_headers=...)`,
   `WsProtocol.send_text(logged_as=...)`).
+- **Lighter orders** (step 12, stage 3), not yet used by any strategy.
+  `actions.LighterPlace` / `LighterCancel` name the market by id and the
+  order by our client order index (1 .. 2^48 - 1), which Lighter echoes in
+  every update and also accepts for cancels. `main.ActionRouter` gives them
+  to `lighter_sender.LighterSender` (network thread), which turns prices and
+  sizes into Lighter's integer units (refusing anything off the grid), signs
+  with a nonce it counts from the startup snapshot, and sends a
+  `jsonapi/sendtx` on ws_2 with its own tx id. Logged: `lighter_tx_sent`
+  before sending, and `lighter_tx_result` with Lighter's answer (matched by
+  that id; `accepted: null` if none within 10 s) and the volume quota left.
+  After a refusal or a missing answer the nonce count can be wrong (a
+  refused transaction may not use its nonce), so nothing new goes out
+  (`nonce_resync`) until every answer is in and `nextNonce` has been read
+  again. On the reader side, `lighter_orders.LighterOrderTracker` keeps the
+  states, the same as Hyperliquid's: "code 200" only means accepted, an
+  order is resting once `account_orders` says "open", and a `canceled-...`
+  status on an order that never rested (post-only would have crossed, say)
+  counts as a rejection. Fills come from the cumulative
+  `filled_base_amount`. Startup also reads the account's tier and volume
+  quota (`accountLimits`): on an Advanced account each new order costs one
+  unit, cancels are free. The auth token lasts 7 h (Lighter refuses more
+  than 8); a longer session gets a warning.
 - **Two queues** (`queues.py`) are all that crosses between the network
   thread and the state machine. `EventQueue` is the session log: the
   network thread appends every event, and `read_events` reads them back,
@@ -331,6 +355,9 @@ network thread (main.py)                        reader thread (log_reader.py)
 | `quoting.py` | Machine 2: `Quote` and `Desired`, the test strategy's quoter, and a TODO list of quoting helpers. |
 | `strategy_mm.py` | Step 10's market maker as a quoter: target quotes with inventory skew. |
 | `reconcile.py` | Machine 3: desired vs actual, pending states included, to places and cancels; client order ids. |
+| `lighter_sender.py` | Lighter transactions out on ws_2: units, nonces, answers, nonce resync. |
+| `lighter_orders.py` | Lighter order states from the log. |
+| `test_lighter_sender.py`, `test_lighter_orders.py` | Their tests (fakes and a throwaway key; nothing reaches Lighter). |
 | `lighter_account.py` | The Lighter account at startup (snapshot event) and its private channels. |
 | `test_lighter_account.py` | The snapshot, its effect on the state, and the auth token staying out of the log. |
 | `lighter_sign.py` | Lighter transactions (create order, cancel, cancel all / dead man's switch) and auth tokens, through Lighter's native signer. |

@@ -6,6 +6,7 @@ import time
 
 from wsproto.utilities import ProtocolError
 
+import actions
 import config
 import dead_mans_switch
 import event_loop
@@ -15,6 +16,7 @@ import hl_http
 import hl_ws
 import lighter_account
 import lighter_feed
+import lighter_sender
 import lighter_sign
 import log_reader
 import logger
@@ -115,6 +117,20 @@ class Ticker:
         self.count += 1
         logger.log("timer", n=self.count)
         return None
+
+
+class ActionRouter:
+    """Each action to its exchange's sender: Lighter's to the Lighter sender,
+    the rest to Hyperliquid's, which is unchanged."""
+
+    LIGHTER = (actions.LighterPlace, actions.LighterCancel)
+
+    def __init__(self, hyperliquid, lighter):
+        self.hyperliquid, self.lighter = hyperliquid, lighter
+
+    def execute(self, trigger_ts, trigger_mono_ns, action):
+        target = self.lighter if isinstance(action, self.LIGHTER) else self.hyperliquid
+        return target.execute(trigger_ts, trigger_mono_ns, action)
 
 
 def drain_actions(reader, sender, switch):
@@ -342,18 +358,33 @@ def main():
     # Lighter's BTC book (market id 1), when LIGHTER_FEED is on: a second
     # WebSocket, to another exchange, on the same loop.
     feed = lighter_ws = None
+    lighter_signer = None
+    if settings.lighter_feed and settings.lighter is not None:
+        creds = settings.lighter
+        lighter_signer = lighter_sign.LighterSigner(creds.private_key, creds.api_key_index,
+                                                    creds.account_index)
+    # Lighter's transactions go out on ws_2 too; without a key or the feed,
+    # Lighter actions are logged as not sent.
+    lighter_tx = lighter_sender.LighterSender(settings, lighter_signer, loop, market_rules={})
+    router = ActionRouter(sender, lighter_tx)
     if settings.lighter_feed:
         feed = lighter_feed.LighterFeed(market_id=1)
-        lighter_ws = hl_ws.WsProtocol(lighter_feed.HOST, lighter_feed.PATH, on_message=feed.on_message)
+
+        def on_lighter_message(text):
+            feed.on_message(text)
+            lighter_tx.on_message(text)
+        lighter_ws = hl_ws.WsProtocol(lighter_feed.HOST, lighter_feed.PATH, on_message=on_lighter_message)
     # With a Lighter key too: the account's state at startup, over HTTP like
     # Hyperliquid's /info, and later its private channels on ws_2.
     lighter_https = {}
     lighter_token = None
-    if lighter_ws is not None and settings.lighter is not None:
-        creds = settings.lighter
-        lighter_signer = lighter_sign.LighterSigner(creds.private_key, creds.api_key_index,
-                                                    creds.account_index)
+    if lighter_ws is not None and lighter_signer is not None:
         lighter_token = lighter_account.auth_token(lighter_signer)
+        if settings.session_seconds > lighter_account.TOKEN_LIFETIME:
+            logger.log("lighter_token_shorter_than_session", token_lifetime=lighter_account.TOKEN_LIFETIME,
+                       session_seconds=settings.session_seconds)
+            print(f"Warning: the Lighter auth token lasts {lighter_account.TOKEN_LIFETIME} s, less than the "
+                  f"session; Lighter order updates may stop after that")
         for name, (path, auth) in lighter_account.startup_requests(
                 creds.account_index, creds.api_key_index, feed.market_id).items():
             lighter_https[name] = hl_http.HttpProtocol(
@@ -376,7 +407,7 @@ def main():
             protocols.append(http)
 
         def ready():
-            drain_actions(reader, sender, switch)
+            drain_actions(reader, router, switch)
             done = (all(http.response is not None for http in [*https.values(), *lighter_https.values()])
                     and ws.is_open() and (lighter_ws is None or lighter_ws.is_open()))
             return "ready" if done else None
@@ -410,7 +441,10 @@ def main():
                 if status_code != 200:
                     raise hl_http.HTTPStatusError(f"Lighter {name} failed with status code {status_code}")
                 lighter_responses[name] = json.loads(body.decode("utf-8"))
-            logger.log(lighter_account.SNAPSHOT_EVENT, **lighter_account.snapshot(lighter_responses))
+            lighter_snapshot = lighter_account.snapshot(lighter_responses)
+            logger.log(lighter_account.SNAPSHOT_EVENT, **lighter_snapshot)
+            lighter_tx.market_rules = lighter_account.market_rules(lighter_responses)
+            lighter_tx.attach(lighter_ws, lighter_snapshot["next_nonce"])
         sender.attach(ws)
 
         subscriptions = [{"type": "l2Book", "coin": "BTC", "fast": True}]
@@ -437,7 +471,7 @@ def main():
 
         # How long it trades before shutting down by itself: HL_SESSION_SECONDS.
         reason = loop.run(settings.session_seconds,
-                          after_events=functools.partial(drain_actions, reader, sender, switch))
+                          after_events=functools.partial(drain_actions, reader, router, switch))
         logger.log("event_loop_stopped", reason=reason)
 
     except BaseException as e:
@@ -449,7 +483,7 @@ def main():
         # First, while the connections are still open: collect and log every action
         # decided so far. Runs on every exit path, including errors and Ctrl+C.
         try:
-            handover = hand_over_actions(reader, sender, loop)
+            handover = hand_over_actions(reader, router, loop)
             finish_dead_mans_switch(switch, sender, loop, ws if ws in protocols else None, handover)
         except Exception as e:
             # Whatever went wrong, the connections below must still be closed.

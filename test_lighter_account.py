@@ -35,6 +35,10 @@ responses = {
             {"market_id": 2, "symbol": "SOL", "sign": 1, "position": "0.000"}]}]},
     "lighter_orders": {"code": 200, "orders": []},
     "lighter_nonce": {"code": 200, "nonce": 7},
+    "lighter_limits": {"code": 200, "user_tier": "advanced", "volume_quota_remaining": "998"},
+    "lighter_market": {"code": 200, "order_books": [{
+        "market_id": 1, "supported_size_decimals": 5, "supported_price_decimals": 1,
+        "min_base_amount": "0.00007", "min_quote_amount": "10.000000"}]},
 }
 snap = lighter_account.snapshot(responses)
 check("snapshot: signed positions by market, flat ones left out",
@@ -42,10 +46,13 @@ check("snapshot: signed positions by market, flat ones left out",
 check("snapshot: next nonce, collateral, orders", (snap["next_nonce"], snap["collateral"], snap["open_orders"])
       == (7, "231.000000", []), snap)
 check("snapshot: JSON-safe for the log", json.loads(json.dumps(snap)) == snap)
+check("snapshot: tier, volume quota, market rules", (snap["tier"], snap["volume_quota"],
+      snap["market_rules"]["1"]["price_decimals"]) == ("advanced", 998, 1), snap)
 reqs = lighter_account.startup_requests(900001, 5, 1)
-check("requests: only the open orders need auth",
+check("requests: only open orders and limits need auth",
       {name: auth for name, (_, auth) in reqs.items()} == {"lighter_account": False, "lighter_orders": True,
-                                                           "lighter_nonce": False})
+                                                           "lighter_nonce": False, "lighter_limits": True,
+                                                           "lighter_market": False})
 check("subscriptions: orders on the market, trades, positions", lighter_account.subscriptions(900001, 1) ==
       ["account_orders/1/900001", "account_all_trades/900001", "account_all_positions/900001"])
 
@@ -63,6 +70,8 @@ out = feed(st, {"ts": 1, "mono_ns": 1, "event": "lighter_account_snapshot", **sn
 check("state: Lighter positions by market id", st.lighter_positions == {1: D("-0.00030"), 0: D("0.0100")})
 check("state: no open orders: Lighter trading allowed", st.lighter_trading_blocked is None)
 check("state: printed", "Lighter account: positions" in out, out)
+check("state: market rules and volume quota", st.lighter_rules[1]["size_decimals"] == 5
+      and st.lighter_orders.volume_quota == 998)
 check("state: Hyperliquid's own state untouched", st.positions == {} and st.trading_blocked is None)
 st = market_state.MarketState()
 feed(st, {"ts": 1, "mono_ns": 1, "event": "lighter_account_snapshot", **dict(snap, open_orders=[{"order_index": 1}])})

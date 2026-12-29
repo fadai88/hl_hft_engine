@@ -10,6 +10,7 @@ import json
 from decimal import Decimal
 
 import lighter_book
+import lighter_orders
 import orders
 
 # The connection id main.py gives the Hyperliquid WebSocket. When a second
@@ -75,6 +76,9 @@ class MarketState:
         self.lighter_ns = None       # mono_ns of the last Lighter book message applied
         self.lighter_positions = {}  # market id (int) -> signed size, from the snapshot
         self.lighter_trading_blocked = None  # why nothing may be placed on Lighter
+        self.lighter_orders = lighter_orders.LighterOrderTracker()
+        self.lighter_rules = {}      # market id (int) -> size/price decimals, minimums
+        self.lighter_changes = []    # the last event's Lighter order changes
 
     def mid(self):
         if self.best_bid is None or self.best_ask is None:
@@ -112,10 +116,15 @@ class MarketState:
 
         conn_id = event.get("conn_id")
         if kind == "ws_receive" and conn_id == LIGHTER_CONN_ID:
-            self._lighter(event, json.loads(event["payload"]))
+            message = json.loads(event["payload"])
+            self._lighter(event, message)
+            self._lighter_orders(event, message)
             return self.orders.on_event(event)  # moves order timeouts on, like any event
-        elif conn_id == LIGHTER_CONN_ID and kind in WS_CLOSE_EVENTS:
+        if conn_id == LIGHTER_CONN_ID and kind in WS_CLOSE_EVENTS:
             self.lighter.invalidate()
+        # Every other event: our own not-sent / sent / result events, and the
+        # clock that moves Lighter order timeouts on.
+        self._lighter_orders(event, None)
 
         payload = json.loads(event["payload"]) if kind == "ws_receive" else None
         changes = self.orders.on_event(event, payload)
@@ -157,6 +166,16 @@ class MarketState:
             print(event["ts"], f"Lighter book: snapshot, {len(self.lighter.bids)} bids, "
                                f"{len(self.lighter.asks)} asks, mid {self.lighter.mid()}")
 
+    def _lighter_orders(self, event, message):
+        self.lighter_changes = self.lighter_orders.on_event(event, message)
+        for key, old, new, why in self.lighter_changes:
+            print(event["ts"], f"Lighter order {key}: {old} -> {new} ({why})")
+
+    def lighter_position(self, market_id):
+        """Signed Lighter position: the snapshot's plus this session's fills."""
+        return (self.lighter_positions.get(market_id, Decimal(0))
+                + self.lighter_orders.filled_position.get(market_id, Decimal(0)))
+
     def _print_mids(self, event):
         hl, lighter = self.mid(), self.lighter.mid()
         if lighter is None:
@@ -166,9 +185,13 @@ class MarketState:
 
     def _apply_lighter_snapshot(self, event):
         self.lighter_positions = {int(m): Decimal(size) for m, size in event.get("positions", {}).items()}
+        self.lighter_rules = {int(m): r for m, r in event.get("market_rules", {}).items()}
+        if event.get("volume_quota") is not None:
+            self.lighter_orders.volume_quota = event["volume_quota"]
         open_orders = event.get("open_orders", [])
         print(event["ts"], f"Lighter account: positions {self.lighter_positions or 'none'}, "
-                           f"{len(open_orders)} open order(s), collateral {event.get('collateral')}")
+                           f"{len(open_orders)} open order(s), collateral {event.get('collateral')}, "
+                           f"tier {event.get('tier')}, volume quota {event.get('volume_quota')}")
         if open_orders:
             # As on Hyperliquid: orders this session didn't place block trading.
             self.lighter_trading_blocked = f"{len(open_orders)} open Lighter order(s) at startup"

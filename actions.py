@@ -19,6 +19,24 @@ class Cancel:
     cloid: str
 
 
+# Lighter (step 12): the market by id, the order by our client order index
+# (1 .. 2^48 - 1). Prices and sizes as decimals, on the market's grid; the
+# sender turns them into Lighter's integer units.
+@dataclass(frozen=True)
+class LighterPlace:
+    market_id: int
+    is_buy: bool
+    price: Decimal
+    size: Decimal
+    client_order_index: int
+    post_only: bool = True
+
+@dataclass(frozen=True)
+class LighterCancel:
+    market_id: int
+    client_order_index: int
+
+
 def to_dict(action):
     """The logged form of an action: its kind plus every field, with Decimals
     as strings (JSON has no Decimal type). Both the network thread, which logs

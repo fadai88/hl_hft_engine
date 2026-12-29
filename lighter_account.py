@@ -5,9 +5,12 @@
 # so does replay.
 #
 # The auth token these need is a secret (it grants access for its
-# lifetime): sent, never logged. A token is valid for at most 8 hours;
-# Lighter checks it when a channel is subscribed, so it covers sessions
-# shorter than that.
+# lifetime): sent, never logged. Lighter refuses a token valid for more than
+# 8 hours ("invalid deadline", measured). When one expires, the subscription
+# stays (measured: no error or unsubscribe 110 s past it), but whether
+# updates keep coming isn't known, so the token is made to outlast the
+# session: TOKEN_LIFETIME covers sessions up to 7 h; main.py warns about
+# longer ones (renewal: step 13).
 import json
 import time
 from decimal import Decimal
@@ -15,7 +18,7 @@ from decimal import Decimal
 import lighter_feed
 
 SNAPSHOT_EVENT = "lighter_account_snapshot"
-TOKEN_LIFETIME = 3600  # seconds; at most 8 hours
+TOKEN_LIFETIME = 7 * 3600  # seconds; Lighter's maximum is 8 hours
 API = "/api/v1"
 
 
@@ -25,7 +28,24 @@ def startup_requests(account_index, api_key_index, market_id):
         "lighter_account": (f"{API}/account?by=index&value={account_index}", False),
         "lighter_orders": (f"{API}/accountActiveOrders?account_index={account_index}&market_id={market_id}", True),
         "lighter_nonce": (f"{API}/nextNonce?account_index={account_index}&api_key_index={api_key_index}", False),
+        # The volume quota left (Advanced accounts: orders cost one each).
+        "lighter_limits": (f"{API}/accountLimits?account_index={account_index}", True),
+        # The market's size and price precision and minimums.
+        "lighter_market": (f"{API}/orderBooks?market_id={market_id}", False),
     }
+
+
+def market_rules(responses):
+    """market id -> the rules the sender and the strategy need."""
+    rules = {}
+    for book in responses["lighter_market"]["order_books"]:
+        rules[book["market_id"]] = {
+            "size_decimals": book["supported_size_decimals"],
+            "price_decimals": book["supported_price_decimals"],
+            "min_base_amount": book["min_base_amount"],
+            "min_quote_amount": book["min_quote_amount"],
+        }
+    return rules
 
 
 def auth_token(signer):
@@ -49,6 +69,10 @@ def snapshot(responses):
         "open_orders": responses["lighter_orders"].get("orders", []),
         "next_nonce": responses["lighter_nonce"]["nonce"],
         "cancel_all_time": account.get("cancel_all_time"),
+        "tier": responses["lighter_limits"].get("user_tier"),
+        "volume_quota": int(responses["lighter_limits"].get("volume_quota_remaining") or 0),
+        # JSON keys are strings: the market id as one.
+        "market_rules": {str(m): r for m, r in market_rules(responses).items()},
     }
 
 
