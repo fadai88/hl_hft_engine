@@ -81,6 +81,7 @@ matters (run after any change to `orders.py`):
 .venv/bin/python test_lighter_orders.py
 .venv/bin/python test_lighter_sender.py   # after: sh fetch_lighter_signer.sh
 .venv/bin/python test_venues.py
+.venv/bin/python test_clock_check.py
 ```
 
 **Check** that a replay reaches the same actions the live run logged. Run it
@@ -277,6 +278,16 @@ network thread (main.py)                        reader thread (log_reader.py)
   Lighter whatever happens here: a scheduled cancel-all can't be nearer
   than 5 minutes either, and each renewal would cost volume quota. A quote
   that rests longer is placed again.
+- **The clock check** (`clock_check.py`). Both exchanges' time limits come
+  from this machine's clock (a Hyperliquid order must arrive within 5 s of
+  its signed time; Lighter needs expiries at least 5 minutes ahead), and
+  under WSL it drifts: the logs show it between 0 and ~5.6 s fast. At
+  startup, before any book is subscribed, one more `/info` request
+  (Hyperliquid's l2Book, which carries the server's time) measures it: a
+  session that sends orders doesn't start if our clock is more than ~1.1 s
+  fast or ~1.3 s slow (`clock_check` event, then `fatal_error`); a dry run
+  only warns. To fix it: `sudo hwclock -s` in WSL, or `wsl --shutdown` from
+  Windows.
 - **Two queues** (`queues.py`) are all that crosses between the network
   thread and the state machine. `EventQueue` is the session log: the
   network thread appends every event, and `read_events` reads them back,
@@ -380,6 +391,8 @@ network thread (main.py)                        reader thread (log_reader.py)
 | `quoting.py` | Machine 2: `Quote` and `Desired`, the test strategy's quoter, and a TODO list of quoting helpers. |
 | `strategy_mm.py` | Step 10's market maker as a quoter: target quotes with inventory skew. |
 | `reconcile.py` | Machine 3: desired vs actual, pending states included, to places and cancels; client order ids. |
+| `clock_check.py` | Is this machine's clock right? Checked at startup. |
+| `test_clock_check.py` | Its bounds. |
 | `venues.py` | Hyperliquid and Lighter as venues for the reconciler and risk checks. |
 | `test_venues.py` | Deciding on Lighter through the whole state machine. |
 | `lighter_sender.py` | Lighter transactions out on ws_2: units, nonces, answers, nonce resync. |

@@ -1,5 +1,7 @@
 # One HTTP/1.1 request and its response over an hl_conn.TlsConnection,
 # driven by the event loop. h11 does the parsing; nothing here touches a socket.
+import time
+
 import h11
 
 import logger
@@ -27,6 +29,7 @@ class HttpProtocol:
         self.status_code = None
         self.body_received = bytearray()
         self.response = None
+        self.completed_ns = None  # time.time_ns() when the response was complete
         self.timer = None
 
     @property
@@ -88,6 +91,7 @@ class HttpProtocol:
                     if self.timer is not None:
                         self.timer.cancel()
                         self.timer = None
+                    self.completed_ns = time.time_ns()
                     self.response = (self.status_code, bytes(self.body_received))
                     # One request per connection: close it now, or a server
                     # closing the idle connection later would look like a

@@ -7,6 +7,7 @@ import time
 from wsproto.utilities import ProtocolError
 
 import actions
+import clock_check
 import config
 import dead_mans_switch
 import event_loop
@@ -53,6 +54,10 @@ CLOSE_TIMEOUT = 12  # seconds
 
 # Errors a connection raises when it breaks.
 CONNECTION_ERRORS = (OSError, ProtocolError, ssl.SSLError)
+
+
+class ClockError(Exception):
+    """This machine's clock is too far off to send orders (clock_check.py)."""
 
 
 class ReaderDiedError(Exception):
@@ -348,7 +353,7 @@ def main():
 
     # The /info requests the session needs before it trades: the perp
     # universe, and with an account, its positions and open orders.
-    info_requests = {"meta": {"type": "meta"}}
+    info_requests = {"meta": {"type": "meta"}, "clock": clock_check.REQUEST}
     if settings.account_address is not None:
         info_requests["positions"] = {"type": "clearinghouseState", "user": settings.account_address}
         info_requests["open_orders"] = {"type": "openOrders", "user": settings.account_address}
@@ -422,6 +427,15 @@ def main():
             if status_code != 200:
                 raise hl_http.HTTPStatusError(f"/info {name} failed with status code {status_code}")
             responses[name] = json.loads(body.decode("utf-8"))
+        # Before any book is subscribed, so nothing has been decided yet.
+        difference_ms = clock_check.measure(https["clock"].completed_ns, responses["clock"])
+        problem = clock_check.verdict(difference_ms)
+        logger.log("clock_check", difference_ms=difference_ms, problem=problem)
+        if problem is not None:
+            if not settings.dry_run:
+                print(f"Not starting: {problem}. {clock_check.FIX}")
+                raise ClockError(problem)
+            print(f"Warning: {problem} (a dry run carries on). {clock_check.FIX}")
         # A perp's asset number is its position in the universe. (szDecimals,
         # also in there, will set price and size precision for other coins.)
         universe = responses["meta"]["universe"]
