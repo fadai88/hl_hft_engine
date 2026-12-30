@@ -87,9 +87,14 @@ class Session:
                        "order_book": {"bids": levels([(best_bid, "1")]), "asks": levels([(best_ask, "1")]),
                                       "nonce": 1, "begin_nonce": 0}}
         else:
+            # Replace both sides, as Lighter does: size 0 removes a level.
+            old_bid, old_ask = self.levels
+            bids = [(best_bid, "2")] + ([(old_bid, "0")] if old_bid != best_bid else [])
+            asks = [(best_ask, "2")] + ([(old_ask, "0")] if old_ask != best_ask else [])
             message = {"type": "update/order_book", "channel": "order_book:1",
-                       "order_book": {"bids": levels([(best_bid, "2")]), "asks": [], "nonce": self.book_nonce + 1,
+                       "order_book": {"bids": levels(bids), "asks": levels(asks), "nonce": self.book_nonce + 1,
                                       "begin_nonce": self.book_nonce}}
+        self.levels = (best_bid, best_ask)
         self.book_nonce += 1
         return self.ws2(message)
 
@@ -246,6 +251,83 @@ s.feed({"event": "session_config", "strategy": "lighter_test"})
 coi = s.book()[0].client_order_index
 s.feed({"event": "action_not_sent", "kind": "LighterPlace", "client_order_index": coi, "reason": "dry_run"})
 check("lighter_test, dry run: one place, never again", all(s.book() == [] for _ in range(5)))
+
+# --- the Lighter market maker (HL_STRATEGY=lighter_mm)
+import strategy_mm as mm  # noqa: E402
+RULES = {"size_decimals": 5, "price_decimals": 1, "min_base_amount": "0.00007", "min_quote_amount": "10.000000"}
+t = mm.lighter_target_quotes(D("48600.05"), D("48600.0"), D("48600.1"), D(0), RULES)
+check("lighter_mm targets: 5 bps either side, on the $0.1 grid, 0.00025 BTC",
+      t[True] == (D("48575.7"), D("0.00025")) and t[False] == (D("48624.4"), D("0.00025")), t)
+t = mm.lighter_target_quotes(D("48600.05"), D("48600.0"), D("48600.1"), D("0.00050"), RULES)
+check("lighter_mm targets: long 0.0005: the bid backs off, the ask comes in, the bid is smaller",
+      t[True][0] < D("48575.7") and t[False][0] < D("48624.4") and t[True][1] == D("0.00025"), t)
+t = mm.lighter_target_quotes(D("48600.05"), D("48600.0"), D("48600.1"), D("0.00075"), RULES)
+check("lighter_mm targets: at the inventory limit, no bid", t[True] is None and t[False] is not None, t)
+t = mm.lighter_target_quotes(D("48600.05"), D("48600.0"), D("48600.1"), D("0.00060"), RULES)
+check("lighter_mm targets: a bid below Lighter's $10 minimum isn't quoted", t[True] is None, t)
+t = mm.lighter_target_quotes(D("48600.05"), D("48599.0"), D("48599.1"), D(0), RULES)
+check("lighter_mm targets: post-only, never at or through the other side",
+      t[True][0] <= D("48599.0") and t[False][0] >= D("48599.1"), t)
+
+s = Session()
+s.feed({"event": "session_config", "strategy": "lighter_mm"})
+check("lighter_mm: its quoter and pacing", isinstance(s.sm.quoter, mm.LighterMarketMakerQuoter)
+      and s.sm.lighter_reconciler.risk.limits.max_places == 4)
+decided = s.book(best_bid="48600.0", best_ask="48600.1")
+check("lighter_mm: a bid and an ask on Lighter, nothing on Hyperliquid",
+      [(type(a).__name__, a.is_buy) for a in decided] == [("LighterPlace", True), ("LighterPlace", False)]
+      and not s.sm.state.orders.orders, decided)
+bid_coi, ask_coi = decided[0].client_order_index, decided[1].client_order_index
+s.order_update(bid_coi, "open")
+s.order_update(ask_coi, "open")
+check("lighter_mm: small moves leave the quotes alone", s.book(best_bid="48602.0", best_ask="48602.1") == [])
+decided = s.book(best_bid="48630.0", best_ask="48630.1")
+check("lighter_mm: a move beyond 3 bps cancels both (free)",
+      sorted(type(a).__name__ for a in decided) == ["LighterCancel", "LighterCancel"], decided)
+
+
+def settle(session, decided):
+    """Lighter confirms every action: places rest, cancels land. Returns
+    every action decided along the way (including on the confirmations)."""
+    seen, queue = [], list(decided)
+    while queue:
+        action = queue.pop(0)
+        seen.append(action)
+        status = "open" if isinstance(action, actions.LighterPlace) else "canceled"
+        queue += session.order_update(action.client_order_index, status)
+    return seen
+
+
+s = Session()
+s.feed({"event": "session_config", "strategy": "lighter_mm"})
+places, outs, price = [], "", 48600
+for _ in range(6):  # the book moves 4 bps each time, within a few seconds
+    done = settle(s, s.book(best_bid=f"{price}.0", best_ask=f"{price}.1"))
+    places += [a for a in done if isinstance(a, actions.LighterPlace)]
+    outs += s.out
+    price += 20
+check("lighter_mm: re-quotes follow the book, at most 4 places a minute",
+      len(places) == 4 and "4 places in 60 s" in (s.sm.lighter_reconciler.last_refusal or ""),
+      (len(places), s.sm.lighter_reconciler.last_refusal))
+s.feed({"event": "timer"}, dt=61)
+done = settle(s, s.book(best_bid=f"{price}.0", best_ask=f"{price}.1"))
+check("lighter_mm: a minute later, quoting again", sum(isinstance(a, actions.LighterPlace) for a in done) == 2, done)
+
+s = Session()
+s.feed({"event": "session_config", "strategy": "lighter_mm"})
+settle(s, s.book())
+decided = s.feed({"event": "timer"}, dt=6)
+check("lighter_mm: a Lighter book older than 5 s pulls both quotes (free cancels)",
+      sorted(type(a).__name__ for a in decided) == ["LighterCancel", "LighterCancel"], decided)
+
+s = Session()
+s.feed({"event": "session_config", "strategy": "lighter_mm"})
+decided = s.book()
+s.order_update(decided[0].client_order_index, "open")
+decided = s.order_update(decided[0].client_order_index, "filled", filled="0.00025")
+check("lighter_mm: a bid fill makes us long on Lighter", s.sm.state.lighter_position(1) == D("0.00025"))
+bids = [a for a in decided if isinstance(a, actions.LighterPlace) and a.is_buy]
+check("lighter_mm: the new bid, on the fill's own event, is further away (skew)", bids and bids[0].price < D("48575.7"), decided)
 
 import os  # noqa: E402
 import tempfile  # noqa: E402

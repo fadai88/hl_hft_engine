@@ -11,7 +11,7 @@
 # reconcile.py turns it into places and cancels, inside risk.py's limits.
 # Everything comes from market_state, itself built only from logged events,
 # so replay quotes exactly the same.
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal
 
 import hl_rules
 import quoting
@@ -82,3 +82,66 @@ class MarketMakerQuoter:
                   else quoting.Quote(COIN, is_buy, *targets[is_buy], post_only=True)
                   for s, is_buy in ((bid_slot, True), (ask_slot, False))}
         return quoting.Desired(quotes, tolerance=mid * REQUOTE_BPS / BPS)
+
+
+# Step 12: the same market maker on
+# Lighter (HL_STRATEGY=lighter_mm). Lighter's mid and Lighter's position
+# only; nothing on Hyperliquid (hedging comes later). Lighter's grid: a
+# price tick of 10^-price_decimals ($0.1 on BTC), sizes in 10^-size_decimals.
+#
+# Placements are what cost volume quota (one each, beyond Lighter's free
+# transaction every 15 s; cancels are free), so this quotes a little
+# wider-tolerant than on Hyperliquid, and risk.LIGHTER_MM_LIMITS paces
+# places at a few a minute.
+LIGHTER_MARKET = 1                         # BTC
+LIGHTER_QUOTE_SIZE = Decimal("0.00025")    # about $12: Lighter's minimum is $10
+LIGHTER_MAX_INVENTORY = Decimal("0.00075")  # three fills either way, about $36
+LIGHTER_DISTANCE_BPS = Decimal("5")
+LIGHTER_REQUOTE_BPS = Decimal("3")
+
+
+def lighter_target_quotes(mid, best_bid, best_ask, position, rules):
+    """As target_quotes, on Lighter's grid: {True: (price, size) or None, False: ...}."""
+    tick = Decimal(1).scaleb(-rules["price_decimals"])
+    step = Decimal(1).scaleb(-rules["size_decimals"])
+    minimum = Decimal(rules["min_quote_amount"])
+    distance = mid * LIGHTER_DISTANCE_BPS / BPS
+    bid_distance, ask_distance = skewed_distances(distance, position, LIGHTER_MAX_INVENTORY)
+    targets = {True: None, False: None}
+    if bid_distance is not None:
+        size = min(LIGHTER_QUOTE_SIZE, LIGHTER_MAX_INVENTORY - position).quantize(step, rounding=ROUND_DOWN)
+        price = (mid - bid_distance).quantize(tick, rounding=ROUND_FLOOR)
+        price = min(price, best_ask - tick)   # post-only: never at or through the ask
+        if size > 0 and price > 0 and price * size >= minimum:
+            targets[True] = (price, size)
+    if ask_distance is not None:
+        size = min(LIGHTER_QUOTE_SIZE, LIGHTER_MAX_INVENTORY + position).quantize(step, rounding=ROUND_DOWN)
+        price = (mid + ask_distance).quantize(tick, rounding=ROUND_CEILING)
+        price = max(price, best_bid + tick)
+        if size > 0 and price * size >= minimum:
+            targets[False] = (price, size)
+    return targets
+
+
+class LighterMarketMakerQuoter:
+    """The market maker on Lighter: a bid and an ask slot at the skewed
+    targets, or empty when Lighter's book is missing or stale (so resting
+    quotes get pulled; cancels cost no quota)."""
+    coin = COIN
+    venues = ("lighter",)
+
+    def desired(self, state):
+        bid_slot = quoting.slot(COIN, True, "lighter")
+        ask_slot = quoting.slot(COIN, False, "lighter")
+        book = state.lighter
+        rules = state.lighter_rules.get(LIGHTER_MARKET)
+        mid = book.mid()
+        age = None if state.now_ns is None or state.lighter_ns is None else state.now_ns - state.lighter_ns
+        if mid is None or rules is None or age is None or age > MAX_BOOK_AGE_NS:
+            return quoting.Desired({bid_slot: None, ask_slot: None})
+        targets = lighter_target_quotes(mid, book.best_bid(), book.best_ask(),
+                                        state.lighter_position(LIGHTER_MARKET), rules)
+        quotes = {s: None if targets[is_buy] is None
+                  else quoting.Quote(COIN, is_buy, *targets[is_buy], post_only=True, venue="lighter")
+                  for s, is_buy in ((bid_slot, True), (ask_slot, False))}
+        return quoting.Desired(quotes, tolerance=mid * LIGHTER_REQUOTE_BPS / BPS)

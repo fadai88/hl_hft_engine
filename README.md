@@ -278,6 +278,16 @@ network thread (main.py)                        reader thread (log_reader.py)
   Lighter whatever happens here: a scheduled cancel-all can't be nearer
   than 5 minutes either, and each renewal would cost volume quota. A quote
   that rests longer is placed again.
+- **Market making on Lighter** (`HL_STRATEGY=lighter_mm`;
+  `strategy_mm.LighterMarketMakerQuoter`). Step 10's market maker on
+  Lighter's book and Lighter's position only (no hedging yet): a bid and
+  an ask 5 bps from Lighter's mid, 0.00025 BTC each (~$12; Lighter's
+  minimum is $10), skewed up to 0.00075 BTC either way, on Lighter's grid
+  ($0.1 ticks), post-only. Pulled when Lighter's book is older than 5 s.
+  Placements are what cost volume quota (cancels are free, and one
+  transaction every 15 s is), so a quote moves only when its target moved
+  more than 3 bps, and `risk.LIGHTER_MM_LIMITS` allows at most 4 places a
+  minute, both sides together. Nothing is placed below the quota reserve.
 - **The clock check** (`clock_check.py`). Both exchanges' time limits come
   from this machine's clock (a Hyperliquid order must arrive within 5 s of
   its signed time; Lighter needs expiries at least 5 minutes ahead), and

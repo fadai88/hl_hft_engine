@@ -21,9 +21,9 @@ NETWORKS = {
 # (steps 5-9); "mm" quotes both sides with inventory skew (step 10). Logged in
 # session_config, and the state machine reads it from there, so a replay runs
 # the strategy its session ran.
-STRATEGIES = ("test", "mm", "lighter_test")
+STRATEGIES = ("test", "mm", "lighter_test", "lighter_mm")
 # Strategies that trade on Lighter: they need its feed and key.
-LIGHTER_STRATEGIES = ("lighter_test",)
+LIGHTER_STRATEGIES = ("lighter_test", "lighter_mm")
 DEFAULT_SESSION_SECONDS = 30
 MAX_SESSION_SECONDS = 24 * 3600
 

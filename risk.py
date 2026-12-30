@@ -43,6 +43,11 @@ LIGHTER_LIMITS = Limits()
 # 5% below the bid. Like TEST_LIMITS, a leftover position is no reason to
 # stop it; a large one still is.
 LIGHTER_TEST_LIMITS = Limits(max_distance_from_mid=Decimal("0.06"), max_position=Decimal("0.01"))
+# Market making on Lighter (strategy_mm.LighterMarketMakerQuoter): every
+# place beyond Lighter's free one per 15 s costs volume quota, so at most 4
+# a minute (both sides together); the position cap is above the quoter's
+# inventory (0.00075) plus a quote.
+LIGHTER_MM_LIMITS = Limits(max_places=4, places_window_ns=60 * S)
 
 class Risk:
     def __init__(self, limits=Limits()):

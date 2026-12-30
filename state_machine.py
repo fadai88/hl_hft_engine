@@ -37,6 +37,9 @@ ACTION_EVENTS = {"action"}
 def build_strategy(name, cloids, lighter_ids):
     """The quoter, and the reconcilers (with their limits) for Hyperliquid
     and Lighter, for a strategy name."""
+    if name == "lighter_mm":
+        return (strategy_mm.LighterMarketMakerQuoter(), reconcile.Reconciler(risk.Risk(risk.Limits()), cloids),
+                reconcile.Reconciler(risk.Risk(risk.LIGHTER_MM_LIMITS), venues.LighterVenue(lighter_ids)))
     if name == "lighter_test":
         return (quoting.LighterTestQuoter(), reconcile.Reconciler(risk.Risk(risk.TEST_LIMITS), cloids),
                 reconcile.Reconciler(risk.Risk(risk.LIGHTER_TEST_LIMITS), venues.LighterVenue(lighter_ids)))
